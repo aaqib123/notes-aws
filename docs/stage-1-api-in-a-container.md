@@ -67,6 +67,8 @@ npm run start:dev
 
 Open http://localhost:3000 in a browser. You should see `Hello World!`. Stop the server with Ctrl+C.
 
+The project is an ES module project (look for `"type": "module"` in `api/package.json`). In ES modules, every import of one of your own files must end in `.js`, even though the file you wrote is `.ts`: write `import { NotesService } from './notes.service.js'`. TypeScript resolves it to the `.ts` file while compiling, and Node finds the compiled `.js` file at runtime. Every code sample in this guide already does this.
+
 ### Step 3: Remove the starter code
 
 The generated hello-world files will be replaced. Inside `api/src/`, delete `app.service.ts` and `app.controller.spec.ts`. Also delete the `api/test/` folder, since its sample test expects the hello-world endpoint.
@@ -95,12 +97,12 @@ npx nest g controller notes --no-spec
 npx nest g service notes --no-spec
 ```
 
-Now make `api/src/app.module.ts` look like this, which removes the deleted `AppService`:
+Now make `api/src/app.module.ts` look like this. It removes the deleted `AppService`, and also the NestJS Observe monitoring module that new projects include, which needs a paid account to do anything. You can remove its package too with `npm uninstall @nestjs/observe`.
 
 ```typescript
 import { Module } from '@nestjs/common';
-import { AppController } from './app.controller';
-import { NotesModule } from './notes/notes.module';
+import { AppController } from './app.controller.js';
+import { NotesModule } from './notes/notes.module.js';
 
 @Module({
   imports: [NotesModule],
@@ -151,9 +153,9 @@ Replace `api/src/notes/notes.service.ts`. It keeps notes in an array in memory.
 
 ```typescript
 import { Injectable, NotFoundException } from '@nestjs/common';
-import { randomUUID } from 'crypto';
-import { CreateNoteDto } from './dto/create-note.dto';
-import { Note } from './note.model';
+import { randomUUID } from 'node:crypto';
+import { CreateNoteDto } from './dto/create-note.dto.js';
+import type { Note } from './note.model.js';
 
 @Injectable()
 export class NotesService {
@@ -207,8 +209,8 @@ import {
   ParseUUIDPipe,
   Post,
 } from '@nestjs/common';
-import { CreateNoteDto } from './dto/create-note.dto';
-import { NotesService } from './notes.service';
+import { CreateNoteDto } from './dto/create-note.dto.js';
+import { NotesService } from './notes.service.js';
 
 @Controller('notes')
 export class NotesController {
@@ -244,7 +246,7 @@ Replace `api/src/main.ts`. The global `ValidationPipe` makes the DTO decorators 
 ```typescript
 import { ValidationPipe } from '@nestjs/common';
 import { NestFactory } from '@nestjs/core';
-import { AppModule } from './app.module';
+import { AppModule } from './app.module.js';
 
 async function bootstrap() {
   const app = await NestFactory.create(AppModule);
@@ -401,6 +403,7 @@ Each experiment takes a few minutes and shows something you will rely on later.
 | `Nest can't resolve dependencies of the AppController` | `AppService` is still referenced somewhere | Remove it from `app.module.ts` and any constructor |
 | `npm ci` fails during the Docker build | `package-lock.json` is missing or out of date | Run `npm install` in `api/` to refresh the lock file, then rebuild |
 | The container keeps restarting | The app crashes on startup | Run `docker compose logs api` and read the first error |
+| Cannot find module ‘./notes.service’ | An import of your own file is missing its .js ending | Write ‘./notes.service.js’ (see the note in Step 2) |
 
 When this stage works, move on to [Stage 2](stage-2-multiple-users.md).
 

@@ -112,7 +112,7 @@ Each section of the tutorial fits a stage of this guide:
 | --- | --- | --- |
 | Start with one file | 1 | The same notes API in one file, validated with Zod. Compare it with Stage 1’s DTO classes. |
 | Store notes in PostgreSQL | 3 (optional extra) | This guide uses MinIO to learn the S3 API. A database is a good extra stage afterwards, since a real app keeps users there. |
-| Sign users in with JWTs | 2 | The basis of Stage 2: hashed passwords, short-lived access tokens, rotating refresh tokens, a global guard, and notes scoped to their owner. |
+| Sign users in with JWTs | 2 | Stage 2 builds the same features by hand with @nestjs/jwt, so you see how each works; the tutorial shows the packaged version, which is the better choice for a real product. |
 | Set security headers and CORS | 2 | Needed once an Angular app calls the API from a browser. |
 | Describe the API with OpenAPI | 2 onwards | Swagger UI lets you test with a token from the browser instead of `curl`. |
 | Add health checks | 4 and 8 | Separate liveness and readiness checks, which nginx and the AWS load balancer use to stop sending traffic to an unhealthy copy. |
