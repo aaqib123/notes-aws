@@ -811,7 +811,7 @@ Each experiment takes a few minutes and shows something you will rely on later.
 | `Cannot find module './notes.service'` | An import of your own file is missing its `.js` ending | Write `'./notes.service.js'` (see Step 2) |
 | The container keeps restarting | The app crashes on startup | Run `docker compose logs api` and read the first error |
 
-When this stage works, move on to [Stage 2](stage-2-multiple-users.md). Check the note in the [overview](README.md#lessons) first: lessons that haven’t been updated for Postgres yet don’t match the code you wrote here.
+When this stage works, move on to [Stage 2](stage-2-multiple-users.md).
 
 ---
 

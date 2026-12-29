@@ -1,12 +1,12 @@
-# Stage 5: Redis caching
+# Stage 5: Redis caching and shared limits
 
 ## Goal
 
-By the end of this stage, both API copies share one Redis server. It keeps refresh tokens, which fixes the random sign-outs from Stage 4, it makes repeated requests faster, and it limits how many requests one user, or one attacker, can make. Expect this stage to take three to four hours.
+By the end of this stage, both API copies share one Redis server. It counts requests for both of them, which closes the hole you found in Stage 4, and it keeps fast copies of data that is read again and again, which takes work off Postgres. Expect this stage to take three to four hours.
 
 ### Read alongside
 
-The “Rate-limit sign-in” section of the [official NestJS tutorial](https://docs.nestjs.com/tutorials/rest-api-jwt-authentication) uses the `@nestjs/throttler` package, and its refresh token store has the same job as the one you replace here. This lesson counts requests by hand, because the counting is only a few Redis commands and worth seeing once. For a real product, use the package.
+The “Rate-limit sign-in” section of the [official NestJS tutorial](https://docs.nestjs.com/tutorials/rest-api-jwt-authentication) tells you to use shared storage when you run more than one copy. This stage builds it. For caching, read the first page of AWS’s guide to [caching strategies](https://docs.aws.amazon.com/AmazonElastiCache/latest/dg/Strategies.html): what it calls “lazy loading” is the pattern you use here.
 
 ## Concepts
 
@@ -20,18 +20,19 @@ The “Rate-limit sign-in” section of the [official NestJS tutorial](https://d
 
 ### What goes in Redis, and what doesn’t
 
-Memory is limited and costs more than disk, so Redis holds small, short-lived data, and MinIO stays the home of everything that must last.
+Here is the test for this stage: **if Redis loses everything, nothing important may be lost.** Memory costs more than disk, and a restart empties it.
 
-| Key | Holds | Expires after | If it is lost |
+| Data | Holds | Expires after | If it is lost |
 | --- | --- | --- | --- |
-| `notes:<userId>` | A copy of the user’s note list | 60 seconds | The next request reads MinIO |
-| `user:<userId>` | A copy of the user’s profile | 60 seconds | The next request reads MinIO |
-| `refresh-token:<hash>` | A refresh token record | 30 days | That user logs in again |
-| `rate:<name>` | A request counter | 60 seconds | The count starts again |
+| `notes:<userId>` | Pages of the user’s note list | 60 seconds | The next request asks Postgres |
+| `user:<userId>` | The user’s profile | 60 seconds | The next request asks Postgres |
+| `rate:<name>` | A request counter | The length of its period | The count starts again |
+
+Refresh tokens stay in Postgres. Many apps keep them in Redis, and that works, but losing them signs everyone out. They are also used only once every 15 minutes per user, so there is nothing to speed up.
 
 ### Caching
 
-A **cache** is a fast copy of data that lives somewhere slower. Listing 40 notes takes 41 calls to MinIO: one to list the keys and one per note. Reading a cached list takes a single Redis call.
+A **cache** is a fast copy of data that lives somewhere slower. Every request to this API runs a query for the signed-in user, and most requests are for the same list of notes that was shown a moment ago.
 
 This lesson uses the **cache-aside** pattern:
 
@@ -41,73 +42,44 @@ This lesson uses the **cache-aside** pattern:
 
 The hard part of caching is **stale** data: a copy that no longer matches the original. Step 3 prevents most of it. A small gap remains: a slow reader can fetch the old list just before a change, and save it just after the invalidation. The TTL is the safety net, because no copy can stay wrong for more than 60 seconds.
 
+Be honest about what a cache gives you. Postgres answers these small queries in a millisecond or two, so on your laptop you will hardly notice a difference in speed. What changes is that most requests no longer reach the database at all. One database serves every copy of your API, so it is usually the first thing that can’t keep up.
+
 ### Failing open or closed
 
 What should happen when Redis is down? It depends on the job:
 
-- **The cache fails open.** Without it, the API is slower but still correct, so it carries on.
-- **Refresh tokens fail closed.** If the API can’t check a token, it must refuse it.
-- **Rate limits fail open here.** The alternative is locking everyone out whenever Redis has a problem. A bank might choose differently.
+- **The cache fails open.** Without it, every request goes to Postgres, which is slower but still correct.
+- **Rate limits fall back.** Letting everyone guess passwords freely would be dangerous, and locking everyone out would be worse. So each copy goes back to counting in its own memory, as in Stage 4. A weaker limit beats both.
 
-### Rate limiting
-
-A **rate limit** caps how many requests are allowed in a period. This lesson uses a **fixed window**: count requests under a key that expires after 60 seconds, and refuse once the count passes the limit. The status code is `429 Too Many Requests`.
-
-| Limit | Counted per | Protects against |
-| --- | --- | --- |
-| 100 requests a minute | Signed-in user | One user overloading the app |
-| 20 sign-ups and logins a minute | Client address | One machine trying many accounts |
-| 5 logins a minute | Email | Many machines guessing one account’s password |
-
-The last limit has a cost: an attacker can use it to keep someone from logging in for as long as they keep trying. Real products soften this with captchas or a second factor.
+An app that stops because its cache stopped has gained a new way to break.
 
 ## Steps
 
-All paths are relative to `notes-aws/`. Start from your finished, tagged Stage 4.
+Start from your finished, tagged Stage 4. Run npm commands inside `api/` and `docker compose` commands in `notes-aws/`.
 
 ### Step 1: Run Redis
 
-Add this line to `.env`, and the same line to `.env.example`:
-
-```
-REDIS_URL=redis://localhost:6379
-```
-
-In `docker-compose.yml`, make three changes. First, give both API copies the Redis address, and make them wait for it. The shared block at the top becomes:
+In `docker-compose.yml`, make three changes. First, add the address of Redis to the `environment` list of the shared `x-api` block at the top:
 
 ```yaml
-# Shared by both API copies.
-x-api: &api
-  build: ./api
-  env_file:
-    - .env
-  environment:
-    - PORT=3000
-    - S3_ENDPOINT=http://minio:9000
     - REDIS_URL=redis://redis:6379
-  depends_on:
-    minio:
-      condition: service_healthy
-    redis:
-      condition: service_healthy
-  healthcheck:
-    test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
-    interval: 10s
-    timeout: 3s
-    retries: 3
-  restart: unless-stopped
 ```
 
-Second, add the service itself, next to `minio`:
+Second, add this to the `depends_on` of the same block:
+
+```yaml
+    redis:
+      condition: service_started
+```
+
+Third, add the service itself, next to `db`:
 
 ```yaml
   redis:
     image: redis:8-alpine
-    command: redis-server --appendonly yes
+    command: redis-server --save "" --maxmemory 64mb --maxmemory-policy allkeys-lru
     ports:
       - "127.0.0.1:6379:6379"
-    volumes:
-      - redis-data:/data
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -116,15 +88,7 @@ Second, add the service itself, next to `minio`:
     restart: unless-stopped
 ```
 
-Third, add its volume at the bottom:
-
-```yaml
-volumes:
-  minio-data:
-  redis-data:
-```
-
-`--appendonly yes` makes Redis also write every change to disk, so restarting it doesn’t sign everyone out.
+Redis can also save to disk, but `--save ""` switches that off, and there is no volume. Everything in it can be thrown away. When the 64 MB are full, `allkeys-lru` removes whatever has not been used for the longest time, which is what you want from a cache.
 
 Start it and say hello. The answer should be `PONG`:
 
@@ -138,33 +102,53 @@ docker compose exec redis redis-cli ping
 Install **ioredis**, a Redis client for Node:
 
 ```bash
-cd api
 npm install ioredis
 ```
 
-Add this line at the end of `api/src/config.ts`:
+Add this line to `api/.env`:
 
-```typescript
-export const redisUrl = () => required('REDIS_URL');
+```
+REDIS_URL=redis://localhost:6379
 ```
 
-Create `api/src/redis/redis.service.ts`. It is an ordinary ioredis client that Nest can inject and close.
+And this one to the schema in `api/src/config.ts`, below `DATABASE_URL`:
+
+```typescript
+  REDIS_URL: z.url(),
+```
+
+Create `api/src/redis/redis.service.ts`. It is an ordinary ioredis client that Nest can inject and close:
 
 ```typescript
 import { Injectable, Logger, type OnApplicationShutdown } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { Redis } from 'ioredis';
-import { redisUrl } from '../config.js';
+import type { Env } from '../config.js';
 
 /** The shared Redis connection. It reconnects by itself after a failure. */
 @Injectable()
 export class RedisService extends Redis implements OnApplicationShutdown {
   private readonly logger = new Logger(RedisService.name);
+  private failed = false;
 
-  constructor() {
-    // Fail within half a second when Redis is down, rather than keep users waiting.
-    super(redisUrl(), { commandTimeout: 500, maxRetriesPerRequest: 1 });
-    // Without a listener, a lost connection would only be reported as noise.
-    this.on('error', (error) => this.logger.error(`Redis: ${error.message}`));
+  constructor(config: ConfigService<Env, true>) {
+    super(config.get('REDIS_URL', { infer: true }), {
+      // Fail at once while disconnected, and within half a second when Redis is stuck.
+      enableOfflineQueue: false,
+      commandTimeout: 500,
+      maxRetriesPerRequest: 1,
+    });
+    // One line when it breaks and one when it is back, not one for every attempt.
+    this.on('error', (error: NodeJS.ErrnoException) => {
+      if (!this.failed) {
+        this.failed = true;
+        this.logger.error(`Redis is unavailable: ${error.message || error.code}`);
+      }
+    });
+    this.on('ready', () => {
+      this.failed = false;
+      this.logger.log('Connected to Redis');
+    });
   }
 
   onApplicationShutdown() {
@@ -173,392 +157,286 @@ export class RedisService extends Redis implements OnApplicationShutdown {
 }
 ```
 
-Create `api/src/redis/cache.service.ts`. `getOrLoad` is the whole cache-aside pattern in one method. A Redis error is logged and then treated as a miss, which is what “failing open” means in code.
+The two time limits matter more than they seem to. A cache that makes people wait while it is broken is worse than no cache.
+
+### Step 3: Share the rate limits
+
+The rate limiter asks a **storage** object to count for it. The default one uses memory. Create `api/src/redis/redis-throttler-storage.ts`, which counts in Redis:
 
 ```typescript
-import { Injectable, Logger } from '@nestjs/common';
+import { Injectable } from '@nestjs/common';
+import { ThrottlerStorageService, type ThrottlerStorage } from '@nestjs/throttler';
+import { RedisService } from './redis.service.js';
+
+/** Counts requests for all copies of the API together. */
+@Injectable()
+export class RedisThrottlerStorage implements ThrottlerStorage {
+  // Used while Redis is down: every copy then counts on its own again.
+  private readonly memory = new ThrottlerStorageService();
+
+  constructor(private readonly redis: RedisService) {}
+
+  async increment(key: string, ttl: number, limit: number, blockDuration: number, name: string) {
+    const counter = `rate:${name}:${key}`;
+    try {
+      const results = await this.redis
+        .multi()
+        .incr(counter)
+        .pexpire(counter, ttl, 'NX')
+        .pttl(counter)
+        .exec();
+      const totalHits = results![0][1] as number;
+      const timeToExpire = Math.ceil((results![2][1] as number) / 1000);
+      return { totalHits, timeToExpire, isBlocked: totalHits > limit, timeToBlockExpire: timeToExpire };
+    } catch {
+      return this.memory.increment(key, ttl, limit, blockDuration, name);
+    }
+  }
+}
+```
+
+`multi()` sends the three commands as one unit. `NX` on the expiry means “only if there isn’t one yet”, so the period starts at the first request and later requests don’t extend it. This is called a **fixed window**.
+
+Look at what is not there: reading the counter, adding one, and writing it back. Two copies doing that at the same moment would both write the same number, and a guess would go uncounted. It is the race from Stage 2 again, and the cure is the same: let the server do it in one step.
+
+### Step 4: Write the cache
+
+Create `api/src/redis/cache.service.ts`. `getOrLoad` is the whole cache-aside pattern in one method:
+
+```typescript
+import { Injectable } from '@nestjs/common';
 import { RedisService } from './redis.service.js';
 
 const TTL_SECONDS = 60;
 
-/** Fast copies of data that lives in storage. Works, only slower, when Redis is down. */
+/** Fast copies of data that lives in Postgres. When Redis is down, everything is a miss. */
 @Injectable()
 export class CacheService {
-  private readonly logger = new Logger(CacheService.name);
-
   constructor(private readonly redis: RedisService) {}
 
-  /** The cached value, or the result of load(), which is then cached. Null is never cached. */
-  async getOrLoad<T>(key: string, load: () => Promise<T>): Promise<T> {
-    const cached = await this.attempt(() => this.redis.get(key));
+  /**
+   * The cached value, or the result of load(), which is then cached. One group holds
+   * several fields, so that one invalidate() removes them all. Null is never cached.
+   * The value goes through JSON, so dates come back as strings.
+   */
+  async getOrLoad<T>(group: string, field: string, load: () => Promise<T | null>): Promise<Json<T> | null> {
+    const cached = await this.attempt(() => this.redis.hget(group, field));
     if (cached) {
-      return JSON.parse(cached) as T;
+      return JSON.parse(cached) as Json<T>;
     }
     const value = await load();
-    if (value !== null) {
-      await this.attempt(() => this.redis.set(key, JSON.stringify(value), 'EX', TTL_SECONDS));
+    if (value === null) {
+      return null;
     }
-    return value;
+    const json = JSON.stringify(value);
+    await this.attempt(() =>
+      this.redis.multi().hset(group, field, json).expire(group, TTL_SECONDS, 'NX').exec(),
+    );
+    return JSON.parse(json) as Json<T>;
   }
 
   /** Call this after changing the original. */
-  async invalidate(key: string): Promise<void> {
-    await this.attempt(() => this.redis.del(key));
+  async invalidate(group: string): Promise<void> {
+    await this.attempt(() => this.redis.del(group));
   }
 
-  private async attempt<T>(command: () => Promise<T>): Promise<T | null> {
+  // RedisService has already logged that Redis is down.
+  private async attempt<R>(command: () => Promise<R>): Promise<R | null> {
     try {
       return await command();
-    } catch (error) {
-      this.logger.warn(`Cache unavailable: ${(error as Error).message}`);
+    } catch {
       return null;
     }
   }
 }
+
+/** What T looks like after a trip through JSON. */
+export type Json<T> = T extends Date ? string : T extends object ? { [K in keyof T]: Json<T[K]> } : T;
 ```
 
-Create `api/src/redis/rate-limit.service.ts`. `multi()` sends the three commands as one unit. `NX` on the expiry means “only if there isn’t one yet”, so the window starts at the first request and later requests don’t extend it.
-
-```typescript
-import { HttpException, HttpStatus, Injectable, Logger } from '@nestjs/common';
-import { RedisService } from './redis.service.js';
-
-const WINDOW_SECONDS = 60;
-
-/** Counts requests per minute, across all copies of the API. */
-@Injectable()
-export class RateLimitService {
-  private readonly logger = new Logger(RateLimitService.name);
-
-  constructor(private readonly redis: RedisService) {}
-
-  /** Counts one request under this name. Throws a 429 when it goes over the limit. */
-  async hit(name: string, limit: number): Promise<void> {
-    const key = `rate:${name}`;
-    let count: number;
-    let secondsLeft: number;
-    try {
-      const results = await this.redis
-        .multi()
-        .incr(key)
-        .expire(key, WINDOW_SECONDS, 'NX')
-        .ttl(key)
-        .exec();
-      count = results![0][1] as number;
-      secondsLeft = results![2][1] as number;
-    } catch (error) {
-      // Redis is down. Serving without limits beats refusing everyone.
-      this.logger.warn(`Rate limit skipped: ${(error as Error).message}`);
-      return;
-    }
-    if (count > limit) {
-      throw new HttpException(
-        `Too many requests. Try again in ${secondsLeft} seconds.`,
-        HttpStatus.TOO_MANY_REQUESTS,
-      );
-    }
-  }
-}
-```
+A user’s list has many pages, and one new note changes all of them. A Redis **hash** solves that: it is one key with many fields inside. Each page is a field, and deleting the key removes every page at once.
 
 Create `api/src/redis/redis.module.ts`:
 
 ```typescript
 import { Module } from '@nestjs/common';
 import { CacheService } from './cache.service.js';
-import { RateLimitService } from './rate-limit.service.js';
+import { RedisThrottlerStorage } from './redis-throttler-storage.js';
 import { RedisService } from './redis.service.js';
 
 @Module({
-  providers: [RedisService, CacheService, RateLimitService],
-  exports: [RedisService, CacheService, RateLimitService],
+  providers: [RedisService, CacheService, RedisThrottlerStorage],
+  exports: [CacheService, RedisThrottlerStorage],
 })
 export class RedisModule {}
 ```
 
-### Step 3: Move refresh tokens to Redis
-
-In Stage 2 you wrote `RefreshTokenStore` as an abstract class, so that this day would be easy. Create `api/src/auth/redis-refresh-token.store.ts`:
+Now connect the rate limiter. In `api/src/app.module.ts`, add these imports:
 
 ```typescript
-import { Injectable } from '@nestjs/common';
-import { RedisService } from '../redis/redis.service.js';
-import { RefreshTokenStore, type RefreshTokenRecord } from './refresh-token.store.js';
-
-// As long as a refresh token can live, so these entries always outlast the tokens.
-const REMEMBER_SECONDS = 30 * 24 * 60 * 60;
-
-/** Refresh tokens shared by every copy of the API. Redis deletes them when they expire. */
-@Injectable()
-export class RedisRefreshTokenStore extends RefreshTokenStore {
-  constructor(private readonly redis: RedisService) {
-    super();
-  }
-
-  async save(record: RefreshTokenRecord) {
-    await this.redis.set(tokenKey(record.id), JSON.stringify(record), 'PXAT', record.expiresAt);
-  }
-
-  async find(id: string) {
-    const [record, usedAt] = await this.redis.mget(tokenKey(id), usedKey(id));
-    if (!record) {
-      return undefined;
-    }
-    return {
-      ...(JSON.parse(record) as RefreshTokenRecord),
-      usedAt: usedAt ? Number(usedAt) : null,
-    };
-  }
-
-  /** NX means "only if it doesn't exist": of two simultaneous calls, one gets OK. */
-  async markUsed(id: string) {
-    const result = await this.redis.set(usedKey(id), Date.now(), 'EX', REMEMBER_SECONDS, 'NX');
-    return result === 'OK';
-  }
-
-  async revokeFamily(familyId: string) {
-    await this.redis.set(familyKey(familyId), 1, 'EX', REMEMBER_SECONDS);
-  }
-
-  async isFamilyRevoked(familyId: string) {
-    return (await this.redis.exists(familyKey(familyId))) === 1;
-  }
-}
-
-const tokenKey = (id: string) => `refresh-token:${id}`;
-const usedKey = (id: string) => `refresh-token-used:${id}`;
-const familyKey = (familyId: string) => `revoked-family:${familyId}`;
+import { RedisModule } from './redis/redis.module.js';
+import { RedisThrottlerStorage } from './redis/redis-throttler-storage.js';
 ```
 
-`markUsed` has the same shape as the sign-up race in Stage 3. “Read it, check it, write it” would leave a gap in which a thief and the real user could both spend the token. One command with `NX` leaves none.
-
-### Step 4: Limit requests
-
-Create `api/src/auth/rate-limit.guard.ts`. It runs after `AuthGuard`, so it knows who is calling.
+and replace the whole `ThrottlerModule.forRoot([...]),` block. The limits are the same as before:
 
 ```typescript
-import { Injectable, type CanActivate, type ExecutionContext } from '@nestjs/common';
-import type { Request } from 'express';
-import { RateLimitService } from '../redis/rate-limit.service.js';
-import type { User } from '../users/user.model.js';
-
-const REQUESTS_PER_MINUTE = 100;
-
-/** Limits each signed-in user. Public routes have no user and are skipped. */
-@Injectable()
-export class RateLimitGuard implements CanActivate {
-  constructor(private readonly rateLimit: RateLimitService) {}
-
-  async canActivate(context: ExecutionContext): Promise<boolean> {
-    const { user } = context.switchToHttp().getRequest<Request & { user?: User }>();
-    if (user) {
-      await this.rateLimit.hit(`user:${user.id}`, REQUESTS_PER_MINUTE);
-    }
-    return true;
-  }
-}
-```
-
-Replace `api/src/auth/auth.controller.ts`, which now limits sign-ups and logins. The email is lowercased first, so `ADA@example.com` and `ada@example.com` share one counter.
-
-```typescript
-import { Body, Controller, HttpCode, Ip, Post } from '@nestjs/common';
-import { RateLimitService } from '../redis/rate-limit.service.js';
-import { AuthService } from './auth.service.js';
-import { Public } from './decorators/public.decorator.js';
-import { LoginDto, RefreshTokenDto, SignUpDto } from './dto/auth.dto.js';
-
-const ATTEMPTS_PER_ADDRESS = 20;
-const LOGINS_PER_EMAIL = 5;
-
-@Public()
-@Controller('auth')
-export class AuthController {
-  constructor(
-    private readonly authService: AuthService,
-    private readonly rateLimit: RateLimitService,
-  ) {}
-
-  @Post('sign-up')
-  async signUp(@Body() dto: SignUpDto, @Ip() ip: string) {
-    await this.rateLimit.hit(`auth-address:${ip}`, ATTEMPTS_PER_ADDRESS);
-    return this.authService.signUp(dto.email, dto.password);
-  }
-
-  @Post('login')
-  @HttpCode(200)
-  async login(@Body() dto: LoginDto, @Ip() ip: string) {
-    await this.rateLimit.hit(`auth-address:${ip}`, ATTEMPTS_PER_ADDRESS);
-    await this.rateLimit.hit(`login:${dto.email.toLowerCase()}`, LOGINS_PER_EMAIL);
-    return this.authService.login(dto.email, dto.password);
-  }
-
-  @Post('refresh')
-  @HttpCode(200)
-  refresh(@Body() dto: RefreshTokenDto) {
-    return this.authService.refresh(dto.refreshToken);
-  }
-
-  @Post('logout')
-  @HttpCode(204)
-  async logout(@Body() dto: RefreshTokenDto) {
-    await this.authService.logout(dto.refreshToken);
-  }
-}
-```
-
-Replace `api/src/auth/auth.module.ts`. Swapping the token store is the one line promised in Stage 2, plus its imports. Nest runs global guards in the order they are listed, so `RateLimitGuard` comes second.
-
-```typescript
-import { Module } from '@nestjs/common';
-import { APP_GUARD } from '@nestjs/core';
-import { JwtModule } from '@nestjs/jwt';
-import { jwtSecret } from '../config.js';
-import { RedisModule } from '../redis/redis.module.js';
-import { UsersModule } from '../users/users.module.js';
-import { AuthController } from './auth.controller.js';
-import { AuthGuard } from './auth.guard.js';
-import { AuthService } from './auth.service.js';
-import { PasswordService } from './password.service.js';
-import { RateLimitGuard } from './rate-limit.guard.js';
-import { RedisRefreshTokenStore } from './redis-refresh-token.store.js';
-import { RefreshTokenStore } from './refresh-token.store.js';
-import { TokenService } from './token.service.js';
-
-@Module({
-  imports: [
-    RedisModule,
-    UsersModule,
-    JwtModule.registerAsync({
-      useFactory: () => ({
-        secret: jwtSecret(),
-        signOptions: { expiresIn: '15m', issuer: 'notes-api', audience: 'notes-api' },
-        verifyOptions: { issuer: 'notes-api', audience: 'notes-api' },
+    ThrottlerModule.forRootAsync({
+      imports: [RedisModule],
+      inject: [RedisThrottlerStorage],
+      useFactory: (storage: RedisThrottlerStorage) => ({
+        storage,
+        throttlers: [
+          // Per IP address, on every route.
+          { name: 'default', ttl: minutes(1), limit: 100 },
+          // Per email and IP address, wherever the request body names an email.
+          {
+            name: 'account',
+            ttl: minutes(15),
+            limit: 5,
+            skipIf: (context) => !accountEmail(context.switchToHttp().getRequest()),
+            getTracker: (req) => `${accountEmail(req)}|${normalizeIp(req.ip)}`,
+          },
+        ],
       }),
     }),
-  ],
-  controllers: [AuthController],
-  providers: [
-    AuthService,
-    PasswordService,
-    TokenService,
-    { provide: RefreshTokenStore, useClass: RedisRefreshTokenStore },
-    // Global guards run in this order: first who you are, then how often you call.
-    { provide: APP_GUARD, useClass: AuthGuard },
-    { provide: APP_GUARD, useClass: RateLimitGuard },
-  ],
-})
-export class AuthModule {}
 ```
 
-You can now delete the `InMemoryRefreshTokenStore` class from `refresh-token.store.ts`, along with the `Injectable` import it used.
+### Step 5: Cache the user and the note list
 
-### Step 5: Cache the note list and the user
-
-Replace `api/src/notes/notes.service.ts`. Compared with Stage 3, `findAll` goes through the cache, and `create` and `remove` invalidate it.
+The guard looks up the user on every single request. In `api/src/users/users.repository.ts`, add the import, and replace the constructor and `findById()`:
 
 ```typescript
-import { Injectable, NotFoundException } from '@nestjs/common';
-import { randomUUID } from 'node:crypto';
 import { CacheService } from '../redis/cache.service.js';
-import { StorageService } from '../storage/storage.service.js';
-import { CreateNoteDto } from './dto/create-note.dto.js';
-import type { Note } from './note.model.js';
+```
 
-@Injectable()
-export class NotesService {
+```typescript
   constructor(
+    @InjectDrizzle() private readonly db: NodePgDatabase,
+    private readonly cache: CacheService,
+  ) {}
+```
+
+```typescript
+  /** Runs on every request, so it is cached. A deleted user can get in for one more minute. */
+  async findById(id: string): Promise<User | null> {
+    const user = await this.cache.getOrLoad<User>(`user:${id}`, 'profile', async () => {
+      const [row] = await this.db.select(columns).from(users).where(eq(users.id, id));
+      return row ?? null;
+    });
+    return user && { ...user, createdAt: new Date(user.createdAt) };
+  }
+```
+
+Read that comment again, because it is a real decision. In Stage 2, deleting a user locked them out at once. Now it can take a minute. For a notes app that is fine. For a bank, you would delete the cached copy together with the user, or not cache it. Every cache trades some freshness for speed, and somebody should decide how much.
+
+In `api/src/notes/notes.service.ts`, add the import and a third constructor parameter:
+
+```typescript
+import { CacheService, type Json } from '../redis/cache.service.js';
+```
+
+```typescript
+  constructor(
+    @InjectDrizzle() private readonly db: NodePgDatabase,
     private readonly storage: StorageService,
     private readonly cache: CacheService,
   ) {}
+```
 
-  /** The owner's notes, oldest first. */
-  findAll(ownerId: string): Promise<Note[]> {
-    return this.cache.getOrLoad(listKey(ownerId), () => this.loadAll(ownerId));
+Replace `findAll()`. Each combination of `limit` and `offset` is one field in the user’s hash:
+
+```typescript
+  async findAll(ownerId: string, { limit, offset }: ListNotesQuery): Promise<Json<Note[]>> {
+    const page = await this.cache.getOrLoad(listKey(ownerId), `${limit}:${offset}`, () =>
+      this.db
+        .select()
+        .from(notes)
+        .where(eq(notes.ownerId, ownerId))
+        .orderBy(desc(notes.createdAt), desc(notes.id))
+        .limit(limit)
+        .offset(offset),
+    );
+    return page ?? [];
   }
+```
 
-  async findOne(ownerId: string, id: string): Promise<Note> {
-    // The owner is part of the key, so someone else's note is simply not there.
-    const note = await this.storage.get<Note>(noteKey(ownerId, id));
-    if (!note) {
-      throw new NotFoundException(`Note ${id} not found`);
-    }
-    return note;
-  }
+Add the key at the bottom of the file:
 
-  async create(ownerId: string, dto: CreateNoteDto): Promise<Note> {
-    const note: Note = {
-      id: randomUUID(),
-      ownerId,
-      title: dto.title,
-      content: dto.content,
-      createdAt: new Date().toISOString(),
-    };
-    await this.storage.put(noteKey(ownerId, note.id), note);
-    await this.cache.invalidate(listKey(ownerId));
-    return note;
-  }
-
-  async remove(ownerId: string, id: string): Promise<void> {
-    await this.findOne(ownerId, id); // S3 deletes silently, so check for the 404 first
-    await this.storage.delete(noteKey(ownerId, id));
-    await this.cache.invalidate(listKey(ownerId));
-  }
-
-  private async loadAll(ownerId: string): Promise<Note[]> {
-    const keys = await this.storage.list(`notes/${ownerId}/`);
-    const notes = await Promise.all(keys.map((key) => this.storage.get<Note>(key)));
-    return notes
-      .filter((note) => note !== null) // deleted between the list and the get
-      .sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-  }
-}
-
-const noteKey = (ownerId: string, id: string) => `notes/${ownerId}/${id}.json`;
+```typescript
 const listKey = (ownerId: string) => `notes:${ownerId}`;
 ```
 
-The order in `create` matters: storage first, cache second. The other way round, a reader could refill the cache with the old list in between.
-
-`create` deletes the cached list instead of adding the new note to it. Two copies adding notes at the same moment would overwrite each other’s version, while deleting twice does no harm.
-
-`AuthGuard` looks up the user on every single request, which costs two storage reads. In `api/src/users/users.service.ts`, inject the cache and use it in `findById`. The hash is removed before anything is cached, so password hashes never reach Redis.
+Then invalidate it everywhere a note changes. Replace `create()` and `update()`:
 
 ```typescript
-  constructor(
-    private readonly storage: StorageService,
-    private readonly cache: CacheService,
-  ) {}
-```
+  async create(ownerId: string, dto: CreateNoteDto): Promise<Note> {
+    const [note] = await this.db
+      .insert(notes)
+      .values({ ...dto, ownerId })
+      .returning();
+    await this.cache.invalidate(listKey(ownerId));
+    return note;
+  }
 
-```typescript
-  /** Called on every request, so it is cached. Password hashes never are. */
-  findById(id: string): Promise<User | null> {
-    return this.cache.getOrLoad(`user:${id}`, async () => {
-      const entry = await this.storage.get<{ email: string }>(idKey(id));
-      const user = entry && (await this.findStored(entry.email));
-      return user && user.id === id ? toUser(user) : null;
-    });
+  async update(ownerId: string, id: string, dto: UpdateNoteDto): Promise<Note> {
+    // One statement, no read before the write: a concurrent DELETE can't be undone.
+    const [note] = await this.db
+      .update(notes)
+      .set({ ...dto, updatedAt: new Date() })
+      .where(this.owned(ownerId, id))
+      .returning();
+    if (!note) {
+      notFound();
+    }
+    await this.cache.invalidate(listKey(ownerId));
+    return note;
   }
 ```
 
-Add the import at the top of the same file:
+And in `remove()`, add this line just above `try {`:
 
 ```typescript
-import { CacheService } from '../redis/cache.service.js';
+    await this.cache.invalidate(listKey(ownerId));
 ```
 
-Finally, in both `api/src/users/users.module.ts` and `api/src/notes/notes.module.ts`, import `RedisModule` and add it to the list:
+The order matters: the database first, the cache second. The other way round, a reader could refill the cache with the old list in between.
+
+`create()` deletes the cached pages instead of adding the new note to them. Working out which pages move by one place is exactly the kind of clever code that goes wrong, while deleting twice does no harm.
+
+Finally, both modules need the cache. In `api/src/users/users.module.ts`, add the import, and an `imports` line inside `@Module({`:
 
 ```typescript
 import { RedisModule } from '../redis/redis.module.js';
 ```
+
+```typescript
+  imports: [RedisModule],
+```
+
+In `api/src/notes/notes.module.ts`, add the same import, and extend the list that is already there:
 
 ```typescript
   imports: [StorageModule, RedisModule],
 ```
 
-### Step 6: Run it and save your work
+### Step 6: Run the tests
+
+In `api/vitest.config.ts`, add this line to `env`:
+
+```typescript
+      REDIS_URL: 'redis://localhost:1',
+```
+
+Nothing listens on port 1, so your tests now run without Redis, on purpose. They prove that the whole app still works while it is down: notes are still correct, and password guessing still stops at five.
+
+```bash
+npm test
+```
+
+You will see `Redis is unavailable` in the output, and all tests pass.
+
+### Step 7: Run it and save your work
 
 ```bash
 docker compose up --build
@@ -568,7 +446,7 @@ When the Checkpoint passes:
 
 ```bash
 git add .
-git commit -m "Stage 5: Redis for refresh tokens, caching and rate limits"
+git commit -m "Stage 5: Redis for shared rate limits and caching"
 git tag stage-5
 git push origin main
 git push origin stage-5
@@ -576,95 +454,80 @@ git push origin stage-5
 
 ## Checkpoint
 
-Run these in Git Bash or WSL on Windows.
+Run these in one terminal, in Git Bash or WSL on Windows.
 
 ```bash
 API=http://localhost:3000
 JSON="Content-Type: application/json"
 field() { node -pe "JSON.parse(require('fs').readFileSync(0)).$1"; }
 redis() { docker compose exec -T redis redis-cli "$@"; }
+code() { curl -s -o /dev/null -w "%{http_code} " "$@"; }
 
-# 1. Log in once, then refresh six times in a row, each time with the newest token
-curl -s -o /dev/null -X POST $API/auth/sign-up -H "$JSON" \
-  -d '{"email":"ada@example.com","password":"correct horse battery"}'
-TOKENS=$(curl -s -X POST $API/auth/login -H "$JSON" \
-  -d '{"email":"ada@example.com","password":"correct horse battery"}')
-FIRST=$(echo "$TOKENS" | field refreshToken)
-for i in 1 2 3 4 5 6; do
-  REFRESH=$(echo "$TOKENS" | field refreshToken)
-  TOKENS=$(curl -s -X POST $API/auth/refresh -H "$JSON" -d "{\"refreshToken\":\"$REFRESH\"}")
-  echo "$TOKENS" | cut -c 1-40
-done
-ADA=$(echo "$TOKENS" | field accessToken)
-USER_ID=$(curl -s $API/me -H "Authorization: Bearer $ADA" | field id)
+# 1. The limit is shared: guess a password 8 times
+for i in $(seq 8); do
+  code -X POST $API/auth/token -H "$JSON" -d '{"email":"victim@example.com","password":"a wrong guess"}'
+done; echo
 
-# 2. Reusing the very first token is still caught, by either copy
-curl -s -X POST $API/auth/refresh -H "$JSON" -d "{\"refreshToken\":\"$FIRST\"}"; echo
+# 2. Sign up, create three notes and list them twice
+AUTH="Authorization: Bearer $(curl -s -X POST $API/auth/sign-up -H "$JSON" \
+  -d "{\"email\":\"redis$(date +%s)@example.com\",\"password\":\"correct horse battery\"}" | field accessToken)"
+USER_ID=$(curl -s $API/me -H "$AUTH" | field id)
+for i in 1 2 3; do code -X POST $API/notes -H "$AUTH" -H "$JSON" -d "{\"title\":\"Note $i\"}"; done; echo
+for i in 1 2; do curl -s $API/notes -H "$AUTH" | field length; done
 
-# 3. Create 40 notes, then list them three times
-for i in $(seq 40); do
-  curl -s -o /dev/null -X POST $API/notes -H "Authorization: Bearer $ADA" -H "$JSON" \
-    -d "{\"title\":\"Note $i\",\"content\":\"text\"}"
-done
-for i in 1 2 3; do
-  curl -s -o /dev/null -w "%{time_total}s\n" $API/notes -H "Authorization: Bearer $ADA"
-done
-
-# 4. Look at the cache
+# 3. Look at the cache
+redis hkeys notes:$USER_ID
 redis ttl notes:$USER_ID
 redis --scan
 
-# 5. A new note appears at once: the second number is one higher
-curl -s $API/notes -H "Authorization: Bearer $ADA" | field length
-curl -s -o /dev/null -X POST $API/notes -H "Authorization: Bearer $ADA" -H "$JSON" \
-  -d '{"title":"One more","content":"text"}'
-curl -s $API/notes -H "Authorization: Bearer $ADA" | field length
+# 4. A new note appears at once
+code -X POST $API/notes -H "$AUTH" -H "$JSON" -d '{"title":"One more"}'
+curl -s $API/notes -H "$AUTH" | field length
 
-# 6. Send 110 requests as one user
-for i in $(seq 110); do
-  curl -s -o /dev/null -w "%{http_code}\n" $API/me -H "Authorization: Bearer $ADA"
-done | sort | uniq -c
-curl -s $API/me -H "Authorization: Bearer $ADA"; echo
+# 5. With the database stopped, the cache still answers what it knows
+docker compose stop db
+code $API/notes -H "$AUTH"; code "$API/notes?limit=7" -H "$AUTH"; echo
+docker compose start db
 
-# 7. Guess a password seven times
-for i in $(seq 7); do
-  curl -s -o /dev/null -w "%{http_code} " -X POST $API/auth/login -H "$JSON" \
-    -d '{"email":"bob@example.com","password":"a wrong guess"}'
+# 6. With Redis stopped, everything still works
+docker compose stop redis
+curl -s -w " %{http_code} in %{time_total}s\n" $API/notes?limit=1 -H "$AUTH"
+for i in $(seq 12); do
+  code -X POST $API/auth/token -H "$JSON" -d '{"email":"victim2@example.com","password":"a wrong guess"}'
 done; echo
+docker compose start redis
 ```
 
 You are done with Stage 5 when every item below is true:
 
-- [ ] All six refreshes return an `accessToken`, although the copies take turns
-- [ ] The very first refresh token returns `Refresh token reused`
-- [ ] The first listing is clearly slower than the next two
-- [ ] `ttl` prints a number up to 60, and the key list shows `notes:`, `user:`, `refresh-token:` and `rate:` keys
-- [ ] The note count goes up by one straight after creating a note
-- [ ] Step 6 shows both `200` and `429`, and the message says how long to wait
-- [ ] The guesses return `401` five times and then `429`
+- [ ] Step 1 shows five `401`s and then only `429`s, although the copies take turns
+- [ ] `hkeys` shows `20:0`, which is the first page of 20 notes, and `ttl` prints a number up to 60
+- [ ] The key list shows `notes:`, `user:` and `rate:` keys
+- [ ] The new note is counted at once: step 4 prints `4`
+- [ ] With the database stopped, the cached page returns `200`, and the page you never asked for returns `500`
+- [ ] With Redis stopped, listing notes is still quick, and the limit falls back to ten guesses, five per copy
+- [ ] `npm test` passes
 - [ ] Your work is committed and tagged `stage-5`
 
-If you repeat the Checkpoint within a minute, you will hit your own limits. Wait, or clear Redis with `docker compose exec redis redis-cli flushall`.
+If you repeat the Checkpoint, you will meet your own limits. Clear them with `docker compose exec redis redis-cli flushall`.
 
 ## Break it on purpose
 
-1. **Watch it work.** Run `docker compose exec redis redis-cli monitor` in a second terminal, then list your notes twice. The first time you see `get`, then `set`; the second time only `get`. Stop it with Ctrl+C.
-2. **Stop Redis.** Run `docker compose stop redis`. Listing notes still works, but takes two to three seconds, because each cache and rate-limit call has to time out first. `/auth/refresh` and `/auth/login` return `500`, because they need the token store and it fails closed. Start it again with `docker compose start redis`, and the API reconnects by itself.
-3. **Forget to invalidate.** Remove the `invalidate` call from `create` and rebuild. List your notes, add one, and list again: it is missing, and appears up to a minute later. Caching bugs often look like this, because the data is right but the user doesn’t see it. Revert the change.
-4. **Poison the cache.** Run `docker compose exec redis redis-cli set notes:<userId> "[]"` with your user’s ID. Your notes are “gone” until the cache is cleared or a note changes. This key has no TTL, since you set it by hand, so it would stay forever. Delete it with `redis-cli del`. Anyone who can write to Redis controls what your API answers, which is why only the API may reach it on AWS.
-5. **Restart everything.** Log in, run `docker compose restart`, and use the refresh token again. It still works, unlike in Stages 2 to 4.
+1. **Watch it work.** Run `docker compose exec redis redis-cli monitor` in a second terminal, then list your notes twice. The first time you see `hget`, then `hset`; the second time only `hget`. Stop it with Ctrl+C.
+2. **Forget to invalidate.** Remove the `invalidate` line from `create()` and rebuild. List your notes, add one, and list again: it is missing, and appears up to a minute later. Caching bugs often look like this, because the data is right but the user doesn’t see it. Undo the change.
+3. **Lose everything.** Run `docker compose exec redis redis-cli flushall`. Nobody is signed out, no note is missing, and the next request fills the cache again. That is the test from the Concepts section.
+4. **Poison the cache.** List your notes, then run `docker compose exec redis redis-cli hset notes:<your user id> 20:0 "[]"`. Your notes are “gone” until the minute is over. Anyone who can write to Redis controls what your API answers, which is why only the API may reach it on AWS.
 
 ## Troubleshooting
 
 | Problem | Likely cause | Fix |
 | --- | --- | --- |
-| `REDIS_URL must be set` at startup | The setting is missing from `.env` | Recheck Step 1 |
-| `Redis: connect ECONNREFUSED 127.0.0.1:6379` in the api container | The container uses `localhost` as the Redis address | Set `REDIS_URL=redis://redis:6379` in the shared block of `docker-compose.yml` |
-| `Nest can't resolve dependencies of the UsersService` | `RedisModule` isn’t imported in `UsersModule` | Recheck the end of Step 5 |
-| Every request returns `429` | You used up the limit while testing | Wait a minute, or run `redis-cli flushall` |
-| The rate limit never triggers | `RateLimitGuard` is listed before `AuthGuard`, so there is no user yet | Swap the two `APP_GUARD` lines |
-| New notes show up late | A missing `invalidate` call | Recheck `create` and `remove` |
-| Refreshing still fails half of the time | `InMemoryRefreshTokenStore` is still in use | Recheck the `useClass` line in Step 4 |
+| `Config validation error: REDIS_URL` | The setting is missing from `api/.env`, `vitest.config.ts`, or the `x-api` block in Compose | Recheck Steps 1, 2 and 6 |
+| `Redis is unavailable` with `ECONNREFUSED` in an API container | The container uses `localhost` as the Redis address | Set `REDIS_URL=redis://redis:6379` in the `x-api` block |
+| `Nest can't resolve dependencies of the UsersRepository` or `NotesService` | `RedisModule` isn’t imported in that module | Recheck the end of Step 5 |
+| Every request returns `429` | You used up a limit while testing. Restarting the API no longer helps, because Redis remembers | Run `docker compose exec redis redis-cli flushall` |
+| New notes show up late | A missing `invalidate` call | Recheck `create()`, `update()` and `remove()` |
+| Ten guesses are still allowed | `ThrottlerModule` still uses memory, or Redis is down | Recheck Step 4, and look for `Connected to Redis` in the log |
 
 When this stage works, move on to [Stage 6](stage-6-kafka.md).
 

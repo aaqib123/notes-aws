@@ -2,11 +2,11 @@
 
 ## Goal
 
-By the end of this stage, two copies of the API run behind a load balancer, and stopping one of them does not take the app down. You will also see what breaks when copies keep things in their own memory, which is the problem Stage 5 solves. Expect this stage to take two to three hours.
+By the end of this stage, two copies of the API run behind a load balancer, and stopping one of them does not take the app down. You will also see what goes wrong when each copy keeps something in its own memory, which is the problem Stage 5 solves. Expect this stage to take two to three hours.
 
 ### Read alongside
 
-The “Add health checks” section of the [official NestJS tutorial](https://docs.nestjs.com/tutorials/rest-api-jwt-authentication) separates a liveness check from a readiness check, as this lesson does. Its note about trusting the proxy matters from now on too, because every request reaches the API through nginx.
+The “Add health checks” section of the [official NestJS tutorial](https://docs.nestjs.com/tutorials/rest-api-jwt-authentication) separates a liveness check from a readiness check, as this lesson does. It uses the `@nestjs/terminus` package, which is worth having once you check many services. Here there is only one to check, so a few lines of your own are enough.
 
 ## Concepts
 
@@ -25,9 +25,10 @@ Any copy may get any request, so no copy may remember something the others need.
 
 | Data | Where it lives | Works with two copies? |
 | --- | --- | --- |
-| Users and notes | MinIO, since Stage 3 | Yes, both copies read the same storage |
+| Users, notes and refresh tokens | Postgres | Yes, both copies use the same database |
+| Attached files | MinIO | Yes, for the same reason |
 | Access tokens | Nowhere: the signature is checked with the shared secret | Yes, either copy can verify a token |
-| Refresh tokens | The memory of the copy that created them | **No** |
+| Rate-limit counters | The memory of the copy that counted | **No** |
 
 The last row is a real bug, and this stage lets you watch it happen.
 
@@ -36,36 +37,50 @@ The last row is a real bug, and this stage lets you watch it happen.
 “Is it healthy?” is really two questions:
 
 - **Liveness**: is the process running and answering? If not, restart it. `/health` answers this.
-- **Readiness**: can it do useful work right now? If not, stop sending it requests, but don’t restart it. The new `/ready` answers this by checking that storage is reachable.
+- **Readiness**: can it do useful work right now? If not, stop sending it requests, but don’t restart it. The new `/ready` answers this by asking Postgres.
 
-Mixing them up causes trouble. If the liveness check failed whenever MinIO was down, Docker or AWS would keep restarting perfectly good API copies, which can’t fix MinIO.
+Mixing them up causes trouble. If the liveness check failed whenever Postgres was down, Docker or AWS would keep restarting perfectly good API copies, which can’t fix Postgres.
+
+`/ready` checks Postgres and not MinIO. Every request needs the database, but only attachments need the storage. Without MinIO, a copy can still do most of its work, so it should keep getting requests.
 
 ### Passive and active health checks
 
 The free version of nginx uses **passive** checks: it learns that a copy is down when a real request to it fails, retries that request on the other copy, and avoids the failed one for a while. AWS’s load balancer uses **active** checks: it calls a health URL every few seconds, and stops sending traffic to copies that fail it. You will point it at `/ready` in Stage 8.
 
+### Databases run out of connections
+
+Every copy opens its own pool of database connections, up to ten in this app. Postgres accepts a fixed number in total, 100 by default, because each one costs it memory. So there is a sum to keep in mind whenever you add copies:
+
+> copies × pool size must stay below what the database accepts
+
+Two copies are nowhere near the limit. Twenty would be, and the errors would appear in the copies that did nothing wrong. A small database on AWS accepts fewer connections than a large one, so you will meet this sum again.
+
 ### Who is calling?
 
-From the API’s point of view, every request now comes from nginx. nginx therefore adds an `X-Forwarded-For` header holding the client’s address. Anyone can send that header, though, so the API must only believe it when it comes from a proxy it trusts. Stage 5 needs the real address to limit login attempts.
+From the API’s point of view, every request now comes from nginx. nginx therefore adds an `X-Forwarded-For` header holding the client’s address. Anyone can send that header, though, so the API must only believe it when it comes from a proxy it trusts. Your rate limits depend on this address being right.
 
 ## Steps
 
-All paths are relative to `notes-aws/`. Start from your finished, tagged Stage 3.
+Start from your finished, tagged Stage 3. Run npm commands inside `api/` and `docker compose` commands in `notes-aws/`.
 
 ### Step 1: Add the readiness and whoami endpoints
 
-Replace `api/src/app.controller.ts`. `/whoami` shows which copy answered and which client address it saw. It exists for learning; you wouldn’t publish it in a real product.
+Replace `api/src/health.controller.ts`. `/whoami` shows which copy answered and which client address it saw. It exists for learning; you wouldn’t publish it in a real product.
 
 ```typescript
-import { Controller, Get, Ip, ServiceUnavailableException } from '@nestjs/common';
 import { hostname } from 'node:os';
-import { Public } from './auth/decorators/public.decorator.js';
-import { StorageService } from './storage/storage.service.js';
+import { Public } from '@nestjs/authentication';
+import { Controller, Get, Ip, ServiceUnavailableException } from '@nestjs/common';
+import { InjectDrizzle } from '@nestjs/drizzle';
+import { SkipThrottle } from '@nestjs/throttler';
+import { sql } from 'drizzle-orm';
+import type { NodePgDatabase } from 'drizzle-orm/node-postgres';
 
 @Public()
+@SkipThrottle()
 @Controller()
-export class AppController {
-  constructor(private readonly storage: StorageService) {}
+export class HealthController {
+  constructor(@InjectDrizzle() private readonly db: NodePgDatabase) {}
 
   /** Liveness: the process is up. Never checks other services. */
   @Get('health')
@@ -77,9 +92,9 @@ export class AppController {
   @Get('ready')
   async ready() {
     try {
-      await this.storage.check();
+      await this.db.execute(sql`SELECT 1`);
     } catch {
-      throw new ServiceUnavailableException('Storage is unreachable');
+      throw new ServiceUnavailableException('The database is unreachable');
     }
     return { status: 'ready' };
   }
@@ -91,61 +106,32 @@ export class AppController {
 }
 ```
 
-Replace `api/src/app.module.ts`, which now imports the storage module for the readiness check:
+### Step 2: Set limits on the connection pool
+
+A database can also be stuck: connected, but not answering. Without a limit, every request would wait for it forever, and so would `/ready`. In `api/src/app.module.ts`, replace the `connection` line inside `DrizzleModule.forRootAsync`:
 
 ```typescript
-import { Module } from '@nestjs/common';
-import { AppController } from './app.controller.js';
-import { AuthModule } from './auth/auth.module.js';
-import { NotesModule } from './notes/notes.module.js';
-import { StorageModule } from './storage/storage.module.js';
-import { UsersModule } from './users/users.module.js';
-
-@Module({
-  imports: [StorageModule, UsersModule, AuthModule, NotesModule],
-  controllers: [AppController],
-})
-export class AppModule {}
+        connection: {
+          connectionString: config.get('DATABASE_URL', { infer: true }),
+          max: 10, // connections per copy of the API
+          connectionTimeoutMillis: 2000,
+          query_timeout: 3000,
+        },
 ```
 
-### Step 2: Give up on slow storage sooner
-
-When you stopped MinIO in Stage 3, each request hung for several seconds before failing. That is a problem for a readiness check, which should answer quickly. In `storageConfig()` in `api/src/config.ts`, change the first line to set limits:
-
-```typescript
-  const config: S3ClientConfig = {
-    region: required('S3_REGION'),
-    maxAttempts: 2,
-    requestHandler: { connectionTimeout: 1000, requestTimeout: 5000 },
-  };
-```
-
-A call now gets one retry instead of two, one second to connect, and five seconds to answer.
+A request now waits at most two seconds for a connection and three seconds for an answer. Every query in this app needs a few milliseconds, so three seconds means something is wrong.
 
 ### Step 3: Trust the proxy
 
-Replace `api/src/main.ts`. `trust proxy` set to `1` means “believe the last proxy in front of me, and nothing further back”. A client that sends its own `X-Forwarded-For` header can’t fool the API, because nginx appends the real address after it.
+In `api/src/main.ts`, replace the line that creates the app:
 
 ```typescript
-import { ValidationPipe } from '@nestjs/common';
-import { NestFactory } from '@nestjs/core';
-import type { NestExpressApplication } from '@nestjs/platform-express';
-import { AppModule } from './app.module.js';
-import { corsOrigins } from './config.js';
-
-async function bootstrap() {
-  const app = await NestFactory.create<NestExpressApplication>(AppModule);
-  app.set('trust proxy', 1);
-  app.useSecurityHeaders();
-  app.enableCors({ origin: corsOrigins() });
-  app.useGlobalPipes(
-    new ValidationPipe({ whitelist: true, forbidNonWhitelisted: true }),
-  );
-  app.enableShutdownHooks();
-  await app.listen(process.env.PORT ?? 3000);
-}
-bootstrap();
+// Believe the proxy that talks to us directly (hop 0), and nothing further back.
+const adapter = new NodeAdapter({ trustProxy: (_address, hop) => hop === 0 });
+const app = await NestFactory.create<NestNodeApplication>(AppModule, adapter);
 ```
+
+A client that sends its own `X-Forwarded-For` header can’t fool the API, because nginx adds the real address after it, and the API only believes the last one.
 
 This is only safe when nobody can reach the API except through the proxy. Step 5 makes sure of that by no longer publishing the API’s port.
 
@@ -200,15 +186,19 @@ Replace `docker-compose.yml`:
 x-api: &api
   build: ./api
   env_file:
-    - .env
+    - ./api/.env
   environment:
     - PORT=3000
+    - DATABASE_URL=postgres://notes:notes@db:5432/notes
     - S3_ENDPOINT=http://minio:9000
+    - S3_PUBLIC_ENDPOINT=http://localhost:9000
   depends_on:
-    minio:
-      condition: service_healthy
+    migrate:
+      condition: service_completed_successfully
+    create-bucket:
+      condition: service_completed_successfully
   healthcheck:
-    test: ["CMD", "wget", "-qO-", "http://localhost:3000/health"]
+    test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
     interval: 10s
     timeout: 3s
     retries: 3
@@ -236,15 +226,43 @@ services:
     <<: *api
     hostname: api-2
 
+  db:
+    image: postgres:17-alpine
+    environment:
+      - POSTGRES_USER=notes
+      - POSTGRES_PASSWORD=notes
+      - POSTGRES_DB=notes
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - db-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "notes", "-d", "notes"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    restart: unless-stopped
+
+  migrate:
+    build:
+      context: ./api
+      target: build
+    command: npm run db:migrate
+    environment:
+      - DATABASE_URL=postgres://notes:notes@db:5432/notes
+    depends_on:
+      db:
+        condition: service_healthy
+
   minio:
     image: cgr.dev/chainguard/minio:latest
     command: server /data --console-address :9001
+    environment:
+      - MINIO_ROOT_USER=notes-local
+      - MINIO_ROOT_PASSWORD=notes-local-secret
     ports:
       - "127.0.0.1:9000:9000"
       - "127.0.0.1:9001:9001"
-    environment:
-      - MINIO_ROOT_USER=${S3_ACCESS_KEY}
-      - MINIO_ROOT_PASSWORD=${S3_SECRET_KEY}
     volumes:
       - minio-data:/data
     healthcheck:
@@ -254,13 +272,25 @@ services:
       retries: 10
     restart: unless-stopped
 
+  create-bucket:
+    image: cgr.dev/chainguard/minio:latest
+    entrypoint: mc
+    command: mb --ignore-existing local/notes-files
+    environment:
+      - MC_HOST_local=http://notes-local:notes-local-secret@minio:9000
+    depends_on:
+      minio:
+        condition: service_healthy
+
 volumes:
+  db-data:
   minio-data:
 ```
 
 - `x-api: &api` defines a block once and gives it a name, and `<<: *api` pastes it in. Compose ignores top-level keys that start with `x-`.
 - Only nginx has a public port now, still 3000 on your laptop, so your commands don’t change. The API copies can only be reached inside the Compose network.
 - `hostname` is what `/whoami` prints.
+- `migrate` still runs once, before either copy starts. If each copy ran the migrations itself, two of them would try to change the same tables at the same moment.
 
 ### Step 6: Run it and save your work
 
@@ -280,16 +310,16 @@ git push origin main
 git push origin stage-4
 ```
 
+From now on, nginx uses port 3000 while Docker is running. To use `npm run start:dev`, stop nginx first with `docker compose stop nginx`.
+
 ## Checkpoint
 
-Run these in Git Bash or WSL on Windows.
+Run these in one terminal, in Git Bash or WSL on Windows.
 
 ```bash
 API=http://localhost:3000
 JSON="Content-Type: application/json"
 field() { node -pe "JSON.parse(require('fs').readFileSync(0)).$1"; }
-login() { curl -s -X POST $API/auth/login -H "$JSON" \
-  -d '{"email":"ada@example.com","password":"correct horse battery"}'; }
 
 # 1. The copies take turns
 for i in 1 2 3 4; do curl -s $API/whoami; echo; done
@@ -297,13 +327,16 @@ for i in 1 2 3 4; do curl -s $API/whoami; echo; done
 # 2. A client can't fake its address
 curl -s $API/whoami -H "X-Forwarded-For: 1.2.3.4"; echo
 
-# 3. One token works on both copies
-curl -s -o /dev/null -X POST $API/auth/sign-up -H "$JSON" \
-  -d '{"email":"ada@example.com","password":"correct horse battery"}'
-ADA=$(login | field accessToken)
-for i in 1 2 3 4; do
-  curl -s -o /dev/null -w "%{http_code} " $API/me -H "Authorization: Bearer $ADA"
-done; echo
+# 3. One sign-in works on both copies, and so does its refresh token
+TOKENS=$(curl -s -X POST $API/auth/sign-up -H "$JSON" \
+  -d "{\"email\":\"lb$(date +%s)@example.com\",\"password\":\"correct horse battery\"}")
+AUTH="Authorization: Bearer $(echo "$TOKENS" | field accessToken)"
+for i in 1 2 3 4; do curl -s -o /dev/null -w "%{http_code} " $API/me -H "$AUTH"; done; echo
+for i in 1 2 3; do
+  REFRESH=$(echo "$TOKENS" | field refreshToken)
+  TOKENS=$(curl -s -X POST $API/auth/token/refresh -H "$JSON" -d "{\"refreshToken\":\"$REFRESH\"}")
+  echo "$TOKENS" | cut -c 1-40
+done
 
 # 4. Stop a copy while requests keep coming
 docker compose stop api-2
@@ -315,64 +348,67 @@ docker compose up -d --wait api-2
 sleep 11
 for i in 1 2 3 4; do curl -s $API/whoami; echo; done
 
-# 6. The bug: log in on one copy, refresh on the other
-refresh() { curl -s -X POST $API/auth/refresh -H "$JSON" -d "{\"refreshToken\":\"$1\"}"; }
-for i in 1 2 3; do
-  REFRESH=$(login | field refreshToken)
-  refresh $REFRESH | cut -c 1-60
-done
+# 6. The bug: guess a password 12 times
+for i in $(seq 12); do
+  curl -s -o /dev/null -w "%{http_code} " -X POST $API/auth/token -H "$JSON" \
+    -d '{"email":"victim@example.com","password":"a wrong guess"}'
+done; echo
 
-# ...then again, with one request in between, so both land on the same copy
-for i in 1 2 3; do
-  REFRESH=$(login | field refreshToken)
-  curl -s -o /dev/null $API/whoami
-  refresh $REFRESH | cut -c 1-60
-done
-
-# 7. Liveness and readiness disagree when storage is down
-docker compose stop minio
+# 7. Liveness and readiness disagree when the database is down
+docker compose stop db
 curl -s $API/health; echo
 curl -s $API/ready; echo
-docker compose start minio
+docker compose start db
 ```
 
 You are done with Stage 4 when every item below is true:
 
 - [ ] `/whoami` switches between `api-1` and `api-2`
 - [ ] The faked address `1.2.3.4` never appears as `clientIp`
-- [ ] The same token returns `200` every time, whichever copy answers
+- [ ] The same access token returns `200` every time, and all three refreshes return new tokens, whichever copy answers
 - [ ] With `api-2` stopped, all twenty requests return `200`
 - [ ] After it returns, `api-2` answers requests again
-- [ ] With storage stopped, `/health` returns `ok` while `/ready` returns `503`
-- [ ] In step 6, the first three refreshes fail with `Refresh token invalid` and the last three return new tokens, and you can explain why (see below)
+- [ ] Step 6 shows ten `401`s before the first `429`, although the limit is five, and you can explain why (see below)
+- [ ] With the database stopped, `/health` returns `ok` while `/ready` returns `503`
 - [ ] Your work is committed and tagged `stage-4`
 
 ### What step 6 shows
 
-Logging in stores the refresh token in the memory of one copy. The copies take turns, so the very next request goes to the other one, which has never heard of that token and answers `401`. With one extra request in between, the refresh lands on the copy that issued the token, and it works. A real user would be signed out at random, with nothing in the logs but an ordinary “Refresh token invalid”.
+Each copy counts in its own memory. nginx takes turns, so each copy sees only every second guess, and allows five of its own. The real limit is now five times the number of copies. Nothing in the logs looks wrong, and the more successful your app gets, the weaker its protection becomes.
 
-One tempting fix is **sticky sessions**, where the load balancer always sends the same client to the same copy. It hides the problem, but everyone on a copy is still signed out when it restarts. The proper fix is to keep the tokens in a store both copies share, which is what Stage 5 does.
+The refresh tokens don’t have this problem, because you put them in Postgres in Stage 2. Had they stayed in memory, users would be signed out at random, whenever a refresh reached the copy that had never seen their token.
+
+One tempting fix is **sticky sessions**, where the load balancer always sends the same client to the same copy. It hides the problem until a copy restarts, or until an attacker uses more than one address. The proper fix is to keep the counters in a store that both copies share. Postgres could do it, but it would mean a write to disk on every single request. Stage 5 uses a store made for exactly this.
 
 ## Break it on purpose
 
 1. **Kill a copy instead of stopping it.** Send requests in a loop with `while true; do curl -s -o /dev/null -w "%{http_code} " localhost:3000/whoami; done`, and run `docker compose kill api-1` in another terminal. You should see no errors, because nginx moves on to the other copy. Start it again with `docker compose up -d`.
 2. **Freeze a copy.** Run `docker compose pause api-1`. The container still exists but answers nothing, like an overloaded server. Send some `/whoami` requests: most are quick, but one takes about a minute, or fails. Connecting still works, so `proxy_connect_timeout` doesn’t help, and nginx waits for its 60-second read timeout. Undo it with `docker compose unpause api-1`. An active health check, as on AWS, would notice the frozen copy without a user having to wait.
-3. **Stop both copies.** With `docker compose stop api-1 api-2`, nginx answers `502 Bad Gateway`. That error always means “the proxy is fine, but the server behind it isn’t”. You will see it on AWS too.
-4. **Trust everyone.** Change `trust proxy` to `true` and rebuild. Repeat the faked-address request, and `clientIp` is now `1.2.3.4`. An attacker could use a new address on every request and slip past any per-address limit. Revert the change.
-5. **Give one copy a different secret.** Add `environment: ["PORT=3000", "S3_ENDPOINT=http://minio:9000", "JWT_SECRET=another-secret-that-is-long-enough"]` under `api-2` and run `docker compose up -d`. Half of your requests now return `401`. All copies must share the same secret. Remove the line again.
+3. **Freeze the database.** Run `docker compose pause db`, then `curl -w " %{time_total}s\n" localhost:3000/ready`. You get a `503` after two or three seconds, thanks to the limits from Step 2. Without them, it would hang. Undo it with `docker compose unpause db`.
+4. **Run out of connections.** Add `command: postgres -c max_connections=12` to the `db` service and run `docker compose up -d`. Then let twelve sleeping sessions take every place for 20 seconds:
+
+   ```bash
+   docker compose exec -d db sh -c \
+     'for i in $(seq 12); do psql -U notes -c "select pg_sleep(20)" & done; wait'
+   curl -s -w " %{http_code}\n" localhost:3000/ready
+   ```
+
+   The database is healthy, but `/ready` returns `503`, and `docker compose logs db` says `sorry, too many clients already`. After 20 seconds it recovers. Two copies of your API can open twenty connections, so with this setting, enough traffic would do the same. Remove the line and run `docker compose up -d` again.
+5. **Stop both copies.** With `docker compose stop api-1 api-2`, nginx answers `502 Bad Gateway`, or `504 Gateway Time-out` if it is still trying the old addresses. Both mean “the proxy is fine, but the server behind it isn’t”. You will see them on AWS too.
+6. **Trust everyone.** Change `trustProxy` to `true` and rebuild. Repeat the faked-address request, and `clientIp` is now `1.2.3.4`. An attacker could use a new address on every request and slip past every limit. Undo the change.
 
 ## Troubleshooting
 
 | Problem | Likely cause | Fix |
 | --- | --- | --- |
-| `port is already allocated` for port 3000 | The old `api` container is still running | Run `docker compose up -d --remove-orphans` |
-| `502 Bad Gateway` | Both API copies are down or still starting | Check `docker compose ps`, then `docker compose logs api-1` |
+| `port is already allocated` for port 3000 | The old `api` container or `npm run start:dev` is still running | Run `docker compose up -d --remove-orphans`, and stop the dev server |
+| `502 Bad Gateway` or `504 Gateway Time-out` | Both API copies are down or still starting | Check `docker compose ps`, then `docker compose logs api-1` |
 | `/whoami` always shows the same copy | The other one failed less than 10 seconds ago, or isn’t running | Wait 10 seconds and check `docker compose ps` |
 | nginx exits with `host not found in upstream` | `resolve` is missing from a `server` line | Recheck Step 4 |
 | nginx exits with `invalid parameter "resolve"` | The nginx version is older than 1.27.3 | Use the `nginx:1.30-alpine` image |
 | `clientIp` is a `172.x` address | On your laptop, that is Docker’s own gateway, which is correct here | Nothing to fix |
 | Changes to `nginx.conf` have no effect | nginx reads its settings only at startup | Run `docker compose restart nginx` |
-| Refreshing sometimes returns `401` | Refresh tokens are still in memory | Expected in this stage; Stage 5 fixes it |
+| Half of your requests return `401` | The copies have different values for `JWT_SECRET` | Both must read the same `api/.env` |
 
 When this stage works, move on to [Stage 5](stage-5-redis.md).
 

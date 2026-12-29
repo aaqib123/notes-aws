@@ -5,15 +5,13 @@ Exported from the Claude Doc on Dec 28, 2026.
 ## Lessons
 
 1. [Stage 1: Notes API and Postgres in containers](stage-1-api-in-a-container.md)
-2. [Stage 2: Multiple users](stage-2-multiple-users.md) (not updated yet)
-3. [Stage 3: Object storage with MinIO](stage-3-object-storage.md) (not updated yet)
-4. [Stage 4: Load balancing with nginx](stage-4-load-balancing.md) (not updated yet)
-5. [Stage 5: Redis caching](stage-5-redis.md) (not updated yet)
-6. [Stage 6: Kafka events](stage-6-kafka.md) (not updated yet)
-7. [Stage 7: Sharing notes (optional)](stage-7-sharing.md) (not updated yet)
-8. [Stage 8: Migrate to AWS](stage-8-migrate-to-aws.md) (not updated yet)
-
-**The guide is moving to Postgres, one lesson at a time.** The rest of this page describes the new plan. Lessons marked “not updated yet” still build on the old Stage 1, which had no database and used Express. Read them for their concepts, but don’t follow their steps: some would overwrite the code you wrote in Stage 1.
+2. [Stage 2: Multiple users](stage-2-multiple-users.md)
+3. [Stage 3: File attachments in MinIO](stage-3-object-storage.md)
+4. [Stage 4: Load balancing with nginx](stage-4-load-balancing.md)
+5. [Stage 5: Redis caching and shared limits](stage-5-redis.md)
+6. [Stage 6: Kafka events](stage-6-kafka.md)
+7. [Stage 7: Sharing notes (optional)](stage-7-sharing.md)
+8. [Stage 8: Migrate to AWS](stage-8-migrate-to-aws.md)
 
 ## How to use this guide
 
@@ -43,8 +41,8 @@ The finished app is a REST API where users sign up, log in, and manage their own
 | 3 | File attachments in MinIO | S3 API, presigned URLs, what belongs in a database and what doesn’t | Laptop |
 | 4 | Two API copies behind nginx | Load balancing, health checks, stateless apps, database connection limits | Laptop |
 | 5 | Redis | Caching, invalidation, rate limits shared by both copies | Laptop |
-| 6 | Kafka and a stats consumer | Topics, partitions, producers, consumers | Laptop |
-| 7 | Sharing notes (optional) | Permission rules in your own code, database transactions | Laptop |
+| 6 | Kafka and a stats consumer | Topics, partitions, consumer groups, the outbox pattern | Laptop |
+| 7 | Sharing notes (optional) | Permission rules in your own code, joins, edits that clash | Laptop |
 | 8 | Move everything to AWS | IAM, EC2, RDS, S3, ALB, private networking, backups | AWS |
 
 The backend uses NestJS because its modules, decorators and dependency injection work the same way as Angular, so most of your effort goes into the new infrastructure rather than a new framework.
@@ -93,13 +91,14 @@ flowchart TD
     nginx -->|spreads requests| api2["api (copy 2)<br/>AWS: EC2 instance"]
     api1 --> db["db (Postgres)<br/>AWS: Amazon RDS"]
     api1 --> minio["minio (attached files)<br/>AWS: Amazon S3"]
-    api1 --> redis["redis (cache)<br/>AWS: ElastiCache or EC2"]
+    api1 --> redis["redis (cache)<br/>AWS: EC2 or ElastiCache"]
     api1 --> kafka["kafka (events)<br/>AWS: EC2 or Amazon MSK"]
     api2 --> db
     api2 --> minio
     api2 --> redis
     api2 --> kafka
     kafka -->|note events| consumer["stats-consumer<br/>AWS: EC2 instance"]
+    consumer --> db
 ```
 
 Each box shows the container you run locally and what replaces it on AWS in Stage 8.
