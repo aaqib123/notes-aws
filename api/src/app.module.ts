@@ -6,6 +6,7 @@ import { DrizzleModule } from '@nestjs/drizzle';
 import { drizzle } from 'drizzle-orm/node-postgres';
 import { envSchema, type Env } from './config.ts';
 import { NotesModule } from './notes/notes.module.js';
+import { HealthController } from './health.controller.ts';
 
 
 @Module({
@@ -20,6 +21,7 @@ import { NotesModule } from './notes/notes.module.js';
     }),
     NotesModule,
   ],
+  controllers: [HealthController],
   providers: [{ provide: APP_PIPE, useClass: StandardSchemaValidationPipe }],
 })
-export class AppModule {}
+export class AppModule { }
