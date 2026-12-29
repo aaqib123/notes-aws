@@ -1,6 +1,6 @@
 # notes-aws
 
-A learning monorepo: a multi-user notes API, built one technology at a time to learn Docker, NestJS, Redis, Kafka and AWS (IAM, EC2, S3 and load balancers).
+A learning monorepo: a multi-user notes API, built one technology at a time to learn NestJS, Postgres, Docker, Redis, Kafka and AWS (IAM, EC2, RDS, S3 and load balancers).
 
 Stages 1 to 7 run entirely on a laptop in Docker containers. Stage 8 moves the finished app to AWS.
 
@@ -10,7 +10,7 @@ Start with the [guide overview](docs/README.md), then work through the lessons i
 
 ## Progress
 
-- [ ] [Stage 1: Notes API in a container](docs/stage-1-api-in-a-container.md)
+- [ ] [Stage 1: Notes API and Postgres in containers](docs/stage-1-api-in-a-container.md)
 - [ ] [Stage 2: Multiple users](docs/stage-2-multiple-users.md)
 - [ ] [Stage 3: Object storage with MinIO](docs/stage-3-object-storage.md)
 - [ ] [Stage 4: Load balancing with nginx](docs/stage-4-load-balancing.md)
