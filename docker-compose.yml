@@ -17,6 +17,8 @@ services:
     restart: unless-stopped
 
   migrate:
+    # Reuse the Dockerfile's build stage so migration dependencies and source are
+    # available, while avoiding the smaller production runtime stage.
     build:
       context: ./api
       target: build
@@ -28,6 +30,8 @@ services:
         condition: service_healthy
 
   api:
+    # Build the complete Dockerfile. Without a target, Compose includes both stages
+    # and the final stage's production image is used to run the NestJS API.
     build: ./api
     ports:
       - "3000:3000"
