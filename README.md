@@ -28,6 +28,7 @@ notes-aws/
 ├── docker-compose.yml      ← runs every service locally
 ├── docs/                   ← the step-by-step guide
 ├── api/                    ← NestJS notes API (Stage 1)
+├── notes-ui/               ← minimal Angular client for the API
 ├── infra/
 │   ├── nginx/              ← load balancer config (Stage 4)
 │   └── aws/                ← AWS setup (Stage 8)
