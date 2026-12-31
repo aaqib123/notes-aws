@@ -14,8 +14,10 @@ export class JwtAuth extends JwtBearerProvider<User> {
     super({ realm: 'notes' });
     registry.registerProvider(this);
   }
-
-  // Called once the signature, `exp`, `iss` and `aud` checked out.
+  
+  // Turns a request into a user.
+  // JwtBearerProvider reads the Authorization header, checks the token's signature, exp, iss and aud, 
+  // and passes the verified claims to your validate(), which loads the user:
   // Returning null (the user was deleted) rejects the token.
   validate({ sub }: JwtClaims) {
     return sub ? this.usersRepository.findById(sub) : null;
