@@ -17,7 +17,7 @@ The “Log in JSON” section and the production checklist of the [official Nest
 | On your laptop | On AWS | What changes in the code |
 | --- | --- | --- |
 | The Postgres container | **Amazon RDS** | Nothing: only `DATABASE_URL` changes |
-| MinIO | **Amazon S3** | Nothing: leave out `S3_ENDPOINT` and the keys |
+| MiniStack | **Amazon S3** | Nothing: leave out `S3_ENDPOINT` and the keys |
 | nginx | **Application Load Balancer** (ALB) | Nothing |
 | Two API containers | Two **EC2** servers, each running one container | JSON logs |
 | Redis and Kafka containers | The same containers on a third EC2 server | Nothing |
@@ -242,7 +242,7 @@ Create `infra/aws/trust-policy.json`. It says **who** may take on a role: EC2 se
 }
 ```
 
-Create `infra/aws/api-policy.json`. It says **what** the API’s role may do. `ACCOUNT_ID` is filled in when you use the file.
+Create `infra/aws/api-policy.json`. It says **what** the API’s role may do. `ACCOUNT_ID` is filled in when you use the file. The first two rules are the ones from `infra/local/api-policy.json`, with the real bucket’s name.
 
 ```json
 {
@@ -519,11 +519,11 @@ After copying your data there should be nothing left to migrate, because the lis
 
 Why not let every API server run the migrations when it starts? Because two servers start at the same moment, and because a failed migration should stop a release, not leave you with servers that restart forever.
 
-Now copy the attached files. MinIO speaks the same language as S3, so the same tool reads from it:
+Now copy the attached files. MiniStack speaks the same language as S3, so the same tool reads from it. The first command runs in a container, which already has MiniStack’s keys, and the second sends the files to AWS with yours:
 
 ```bash
-AWS_ACCESS_KEY_ID=notes-local AWS_SECRET_ACCESS_KEY=notes-local-secret \
-  aws s3 sync s3://notes-files ./export --endpoint-url http://localhost:9000
+docker compose run --rm -v "$PWD/export:/export" --entrypoint aws setup-storage \
+  s3 sync s3://notes-files /export
 aws s3 sync ./export s3://$BUCKET
 rm -rf ./export
 aws s3 ls s3://$BUCKET --recursive --summarize | tail -3
@@ -849,7 +849,7 @@ TARGETS=$(aws elbv2 describe-target-groups --names notes-api \
 You now have every part of the original plan working. These are good next projects, roughly in order of usefulness:
 
 - **HTTPS.** Buy a domain, get a free certificate from **AWS Certificate Manager**, and add a listener on port 443. Only then open the load balancer to everyone, with `--cidr 0.0.0.0/0`.
-- **A frontend.** An Angular app on another address needs two permissions: its address in `CORS_ORIGINS` for the API, and a **CORS rule on the bucket**, because browsers upload to S3 directly. Look up `aws s3api put-bucket-cors`.
+- **A frontend.** An Angular app on another address needs two permissions: its address in `CORS_ORIGINS` for the API, and a **CORS rule on the bucket**, because browsers upload to S3 directly. Copy `infra/local/cors.json` to `infra/aws/cors.json`, put the app’s real address in it, and run `aws s3api put-bucket-cors --bucket $BUCKET --cors-configuration file://infra/aws/cors.json`.
 - **Infrastructure as code.** Describe Steps 2 to 9 in **AWS CDK**, which you can write in TypeScript, or in **Terraform**. Creating and deleting everything becomes one command, and changes can be reviewed like code.
 - **Separate database users.** The API and the stats consumer sign in as the same user, who owns everything. Give the consumer a user that may use only the `stats` schema, and the API one that can’t change tables. Only `migrate` needs more.
 - **Auto Scaling.** An Auto Scaling group replaces broken servers by itself and adds more when it gets busy. Your user data script is already most of what it needs.

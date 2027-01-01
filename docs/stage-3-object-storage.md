@@ -1,10 +1,10 @@
-# Stage 3: File attachments in MinIO
+# Stage 3: File attachments in S3 storage
 
 ## Goal
 
 By the end of this stage, users can attach files to their notes. The files live in S3-compatible object storage, Postgres keeps the details about them, and uploads and downloads go straight between the client and the storage without passing through your API. Expect this stage to take three to four hours.
 
-This is the S3 stage. **MinIO** plays the part of Amazon S3 on your laptop, and in Stage 8 you switch to the real one by changing settings, not code.
+This is the S3 stage. **MiniStack**, a free program that imitates AWS, plays the part of Amazon S3 on your laptop, and in Stage 8 you switch to the real one by changing settings, not code.
 
 ### Read alongside
 
@@ -18,7 +18,7 @@ The NestJS tutorial you followed so far doesn’t cover files. Read the first ha
 
 Keys look like folder paths, but there are no folders. `notes/42/` is just a **prefix** that many keys share, and listing by prefix is the only kind of search you get.
 
-**Amazon S3** is AWS’s object storage, and its API became a standard that many products copy. MinIO is one of them. Code written for it works on S3 too.
+**Amazon S3** is AWS’s object storage, and its API became a standard that many products copy. MiniStack answers the same requests on your laptop, so code written against it works on S3 too. It also imitates other AWS services, such as IAM, which decides who may do what.
 
 ### What goes where
 
@@ -42,7 +42,7 @@ A **presigned URL** avoids that. The API checks that the user may do this, then 
 sequenceDiagram
     participant C as Client
     participant A as API
-    participant S as MinIO / S3
+    participant S as MiniStack / S3
     C->>A: 1. I want to attach photo.jpg, 2 MB
     A->>C: 2. Allowed. Here is an upload link
     C->>S: 3. PUT the file to the link
@@ -64,15 +64,55 @@ A database transaction can’t include the bucket. Something can always fail bet
 
 The rule: **leave behind something useless, never something broken.**
 
+### Browsers need permission from the bucket
+
+An Angular app at `localhost:4200` that uploads to a link is calling another address, so the browser first asks the storage whether that is allowed. The answer comes from the bucket’s **CORS rule**, which is separate from `CORS_ORIGINS` in your API. Without a rule, S3 refuses every browser, although `curl` still works. MiniStack does the same, so you set the rule now rather than finding out on AWS.
+
 ### Access keys today, an IAM role later
 
-MinIO needs to know who is calling, so the API has an **access key** and a **secret key** in `.env`. On AWS you will leave those two settings out. The AWS SDK then looks for credentials in other places, and finds the temporary ones that AWS gives a server through its **IAM role**. No key is ever stored on the server.
+The storage needs to know who is calling, so the API has an **access key** and a **secret key** in `.env`. They belong to a user of its own, `notes-api`, which may only use files under `notes/` in one bucket. If the API ever needs a permission that it doesn’t have, you find out on your laptop. On AWS you will leave those two settings out. The AWS SDK then looks for credentials in other places, and finds the temporary ones that AWS gives a server through its **IAM role**. No key is ever stored on the server.
 
 ## Steps
 
 Start from your finished, tagged Stage 2. As before, run npm commands inside `api/` and `docker compose` commands in `notes-aws/`.
 
-### Step 1: Run MinIO
+### Step 1: Run MiniStack
+
+Create `infra/local/api-policy.json`. It lists what the API may do, and Stage 8 uses the same two rules for the real bucket:
+
+```json
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "ListFiles",
+      "Effect": "Allow",
+      "Action": "s3:ListBucket",
+      "Resource": "arn:aws:s3:::notes-files"
+    },
+    {
+      "Sid": "ReadAndWriteFiles",
+      "Effect": "Allow",
+      "Action": ["s3:GetObject", "s3:PutObject", "s3:DeleteObject"],
+      "Resource": "arn:aws:s3:::notes-files/notes/*"
+    }
+  ]
+}
+```
+
+Create `infra/local/cors.json`. It lists the websites that may upload and download from a browser:
+
+```json
+{
+  "CORSRules": [
+    {
+      "AllowedOrigins": ["http://localhost:4200"],
+      "AllowedMethods": ["GET", "PUT"],
+      "AllowedHeaders": ["content-type"]
+    }
+  ]
+}
+```
 
 Replace `docker-compose.yml`. Two services are new, and `api` gets two more settings:
 
@@ -95,32 +135,40 @@ services:
       retries: 10
     restart: unless-stopped
 
-  minio:
-    image: cgr.dev/chainguard/minio:latest
-    command: server /data --console-address :9001
+  ministack:
+    image: ministackorg/ministack:1.6.6
     environment:
-      - MINIO_ROOT_USER=notes-local
-      - MINIO_ROOT_PASSWORD=notes-local-secret
+      - AUTH=true
+      - AWS_ACCESS_KEY_ID=local-admin
+      - AWS_SECRET_ACCESS_KEY=local-admin-secret
+      - S3_PERSIST=1
+      - S3_DATA_DIR=/data/s3
+      - PERSIST_STATE=1
+      - STATE_DIR=/data/state
     ports:
-      - "127.0.0.1:9000:9000"
-      - "127.0.0.1:9001:9001"
+      - "127.0.0.1:4566:4566"
     volumes:
-      - minio-data:/data
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      - ministack-data:/data
     restart: unless-stopped
 
-  create-bucket:
-    image: cgr.dev/chainguard/minio:latest
-    entrypoint: mc
-    command: mb --ignore-existing local/notes-files
+  setup-storage:
+    image: ministackorg/ministack:1.6.6
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        aws s3api head-bucket --bucket notes-files 2>/dev/null || aws s3api create-bucket --bucket notes-files
+        aws s3api put-bucket-cors --bucket notes-files --cors-configuration file:///setup/cors.json
+        aws iam get-user --user-name notes-api >/dev/null 2>&1 || aws iam create-user --user-name notes-api
+        aws iam put-user-policy --user-name notes-api --policy-name notes-api --policy-document file:///setup/api-policy.json
     environment:
-      - MC_HOST_local=http://notes-local:notes-local-secret@minio:9000
+      - AWS_ENDPOINT_URL=http://ministack:4566
+      - AWS_DEFAULT_REGION=us-east-1
+      - AWS_ACCESS_KEY_ID=local-admin
+      - AWS_SECRET_ACCESS_KEY=local-admin-secret
+    volumes:
+      - ./infra/local:/setup:ro
     depends_on:
-      minio:
+      ministack:
         condition: service_healthy
 
   migrate:
@@ -143,12 +191,12 @@ services:
     environment:
       - PORT=3000
       - DATABASE_URL=postgres://notes:notes@db:5432/notes
-      - S3_ENDPOINT=http://minio:9000
-      - S3_PUBLIC_ENDPOINT=http://localhost:9000
+      - S3_ENDPOINT=http://ministack:4566
+      - S3_PUBLIC_ENDPOINT=http://localhost:4566
     depends_on:
       migrate:
         condition: service_completed_successfully
-      create-bucket:
+      setup-storage:
         condition: service_completed_successfully
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
@@ -159,22 +207,31 @@ services:
 
 volumes:
   db-data:
-  minio-data:
+  ministack-data:
 ```
 
-- **The image.** MinIO’s makers stopped publishing free images, so this uses the one that Chainguard, a security company, builds from the same source.
-- **Two ports.** 9000 is the S3 API, and 9001 is a web page for browsing files.
-- **`create-bucket` runs once and exits**, like `migrate`. `mc` is MinIO’s command-line tool. Creating a bucket is part of setting up a place to run, not something the API should do, or be allowed to do.
-- **Two addresses for one storage.** The API’s container reaches MinIO at `minio:9000`. Your browser or `curl` runs outside Docker and needs `localhost:9000`. The address is part of what gets signed, so the API has to know both. On AWS, both are the same and neither setting is needed.
+- **`AUTH=true` matters most.** Without it, MiniStack accepts uploads with a wrong signature, or with none, so a mistake in your code would only show up on AWS.
+- **`local-admin`** is MiniStack’s own administrator, like the root user of an AWS account. Only `setup-storage` uses it. The API never does.
+- **`S3_PERSIST` and `PERSIST_STATE`** keep the files, and the users and keys, in the volume. By default, MiniStack forgets everything when its container is removed.
+- **The version is fixed.** MiniStack is young and changes often, so upgrade when you choose to, and run the Checkpoint again afterwards.
+- **`setup-storage` runs once and exits**, like `migrate`. It creates the bucket, its CORS rule and the API’s user with ordinary AWS commands, and is safe to run again. Setting up a place to run is not something the API should do, or be allowed to do.
+- **Two addresses for one storage.** The API’s container reaches MiniStack at `ministack:4566`. Your browser or `curl` runs outside Docker and needs `localhost:4566`. The address is part of what gets signed, so the API has to know both. On AWS, both are the same and neither setting is needed.
 
 Stop the old API and start the new services:
 
 ```bash
 docker compose stop api
-docker compose up -d db minio create-bucket
+docker compose up -d db ministack setup-storage
+docker compose logs setup-storage
 ```
 
-Open http://localhost:9001 and sign in with `notes-local` and `notes-local-secret`. You should see an empty bucket called `notes-files`.
+The log shows a new bucket and a new user, and no errors. Now create an access key for that user:
+
+```bash
+docker compose exec ministack awslocal iam create-access-key --user-name notes-api
+```
+
+Keep the `AccessKeyId` and `SecretAccessKey` from the answer for the next step. As on AWS, the secret is shown only once. `awslocal` is the normal `aws` command, pointed at MiniStack. It runs inside the container, so it never touches a real AWS account.
 
 ### Step 2: Add the settings and the S3 client
 
@@ -182,13 +239,13 @@ Open http://localhost:9001 and sign in with `notes-local` and `notes-local-secre
 npm install @aws-sdk/client-s3 @aws-sdk/s3-request-presigner
 ```
 
-Add these lines to `api/.env`. These keys only open the MinIO on your laptop, so simple values are fine.
+Add these lines to `api/.env`. Use the two values you just got for the keys.
 
 ```
-S3_ENDPOINT=http://localhost:9000
+S3_ENDPOINT=http://localhost:4566
 S3_BUCKET=notes-files
-S3_ACCESS_KEY=notes-local
-S3_SECRET_KEY=notes-local-secret
+S3_ACCESS_KEY=paste-your-access-key-id-here
+S3_SECRET_KEY=paste-your-secret-access-key-here
 ```
 
 Replace `api/src/config.ts`:
@@ -210,7 +267,7 @@ export const envSchema = z.object({
     .pipe(z.array(z.url())),
   S3_BUCKET: z.string().min(1),
   S3_REGION: z.string().default('us-east-1'),
-  // Only for MinIO. Without them, the SDK calls Amazon S3 and finds its own credentials.
+  // Only for MiniStack. Without them, the SDK calls Amazon S3 and finds its own credentials.
   S3_ENDPOINT: z.url().optional(),
   S3_PUBLIC_ENDPOINT: z.url().optional(),
   S3_ACCESS_KEY: z.string().optional(),
@@ -328,7 +385,7 @@ export class StorageService {
 ```
 
 - `attachment` in `downloadUrl` tells the browser to save the file, not to open it. Users can upload anything, and an uploaded web page should not run in someone else’s browser.
-- `forcePathStyle` puts the bucket in the path (`http://localhost:9000/notes-files/...`). S3 normally puts it in the host name, which would need extra DNS setup on your laptop.
+- `forcePathStyle` puts the bucket in the path (`http://localhost:4566/notes-files/...`). S3 normally puts it in the host name, which would need extra DNS setup on your laptop.
 
 Create `api/src/storage/storage.module.ts`:
 
@@ -627,7 +684,7 @@ In `api/vitest.config.ts`, add a bucket name to `env`. The tests never contact i
       S3_BUCKET: 'unused-in-tests',
 ```
 
-Create `api/test/attachments.spec.ts`. The storage is replaced by a small fake, because these tests are about your rules, not about MinIO:
+Create `api/test/attachments.spec.ts`. The storage is replaced by a small fake, because these tests are about your rules, not about the storage:
 
 ```typescript
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -739,7 +796,7 @@ echo "$UPLOAD"
 # 3. Say "done" too early
 curl -s -X POST $API/notes/$NOTE/attachments/$FILE/complete -H "$AUTH"; echo
 
-# 4. Upload straight to MinIO, then say "done"
+# 4. Upload straight to the storage, then say "done"
 curl -s -w "%{http_code}\n" -X PUT "$UPLOAD" -H "Content-Type: text/plain" --data-binary @hello.txt
 curl -s -X POST $API/notes/$NOTE/attachments/$FILE/complete -H "$AUTH"; echo
 
@@ -749,21 +806,28 @@ DOWNLOAD=$(curl -s $API/notes/$NOTE/attachments/$FILE/download -H "$AUTH" | fiel
 curl -i "$DOWNLOAD"; echo
 
 # 6. The file is in the bucket
-docker compose run --rm create-bucket ls -r local/notes-files
+docker compose exec ministack awslocal s3 ls --recursive s3://notes-files
+
+# A browser at localhost:4200 may upload, and other websites may not
+for ORIGIN in http://localhost:4200 http://localhost:9999; do
+  curl -s -o /dev/null -w "$ORIGIN %{http_code}\n" -X OPTIONS "$UPLOAD" -H "Origin: $ORIGIN" \
+    -H "Access-Control-Request-Method: PUT" -H "Access-Control-Request-Headers: content-type"
+done
 
 # 7. Delete the note: the file goes too
 curl -s -w "%{http_code}\n" -X DELETE $API/notes/$NOTE -H "$AUTH"
-docker compose run --rm create-bucket ls -r local/notes-files
+docker compose exec ministack awslocal s3 ls --recursive s3://notes-files
 rm hello.txt
 ```
 
 You are done with Stage 3 when every item below is true:
 
-- [ ] The upload link starts with `http://localhost:9000`, not `http://minio:9000`
+- [ ] The upload link starts with `http://localhost:4566`, not `http://ministack:4566`
 - [ ] Completing before the upload returns `409`
 - [ ] The upload returns `200`, and completing it returns the attachment with an `uploadedAt`
 - [ ] The download returns `Hello, S3!` with a `Content-Disposition` header that holds the filename
 - [ ] The bucket holds one file, and none after you delete the note
+- [ ] The browser check prints `200` for `localhost:4200` and `403` for the other address
 - [ ] `npm test` passes
 - [ ] Your work is committed and tagged `stage-3`
 
@@ -771,23 +835,26 @@ You are done with Stage 3 when every item below is true:
 
 For these, run steps 1 and 2 of the Checkpoint again with a new email, to get a fresh `UPLOAD` link.
 
-1. **Upload something else.** Send a longer file: `curl -X PUT "$UPLOAD" -H "Content-Type: text/plain" -d "This is more than ten bytes"`. MinIO answers `403` with `SignatureDoesNotMatch`. The size you announced is part of the signature, so nobody can ask for a 10-byte link and store a gigabyte.
+1. **Upload something else.** Send a longer file: `curl -X PUT "$UPLOAD" -H "Content-Type: text/plain" -d "This is more than ten bytes"`. MiniStack answers `403` with `SignatureDoesNotMatch`, as S3 does. The size you announced is part of the signature, so nobody can ask for a 10-byte link and store a gigabyte.
 2. **Change the address.** Replace `localhost` with `127.0.0.1` in the link. It is the same computer, but the signature covers the exact host name, so you get `403` again. This is why the API needs `S3_PUBLIC_ENDPOINT`.
 3. **Pass a link around.** Open the download link in a private browser window. It works with no token at all. Try it again after five minutes, and it says `Request has expired`.
-4. **Stop the storage.** Run `docker compose stop minio`. Notes still work, and the API even hands out upload links, because signing needs no connection. Uploading fails, and so does `complete`. Start it again with `docker compose start minio`.
+4. **Stop the storage.** Run `docker compose stop ministack`. Notes still work, and the API even hands out upload links, because signing needs no connection. Uploading fails, and so does `complete`. Start it again with `docker compose start ministack`.
 5. **Abandon an upload.** Ask for a link and don’t use it. The list of attachments stays empty, but the row exists: `docker compose exec db psql -U notes -d notes -c "SELECT filename, uploaded_at FROM attachments"`. A real product would delete rows like this one after a day.
+6. **Ask for too much.** In `infra/local/api-policy.json`, remove `"s3:PutObject"` and run `docker compose run --rm setup-storage`. The API still hands out links, but uploading with one now fails with `403`, because a link is only worth what its signer may do. Put it back and run the command again.
 
 ## Troubleshooting
 
 | Problem | Likely cause | Fix |
 | --- | --- | --- |
 | `SignatureDoesNotMatch` when uploading | The `Content-Type` or size differs from what you asked for, or the link was changed or cut off | Send the same type, use `--data-binary`, and keep the quotes around `"$UPLOAD"` |
-| The link starts with `http://minio:9000` | `S3_PUBLIC_ENDPOINT` is missing under `api` in `docker-compose.yml` | Recheck Step 1 |
+| The link starts with `http://ministack:4566` | `S3_PUBLIC_ENDPOINT` is missing under `api` in `docker-compose.yml` | Recheck Step 1 |
 | `Config validation error: S3_BUCKET` | `api/.env` or `vitest.config.ts` is missing the setting | Recheck Steps 2 and 7 |
-| `NoSuchBucket` | `create-bucket` didn’t run | Run `docker compose up -d create-bucket`, and check `docker compose logs create-bucket` |
-| `InvalidAccessKeyId` | The keys in `api/.env` differ from the ones in `docker-compose.yml` | Make them match, then run `docker compose up -d` |
+| `NoSuchBucket` | `setup-storage` didn’t run | Run `docker compose up -d setup-storage`, and check `docker compose logs setup-storage` |
+| `InvalidAccessKeyId`, or uploads fail after `docker compose down -v` | The key in `api/.env` doesn’t exist. `-v` also deletes the user and its keys | Create a new key as in Step 1, put it in `api/.env`, then run `docker compose up -d` |
+| `AccessDenied` | The API’s user lacks a permission | Compare `infra/local/api-policy.json` with Step 1, then run `docker compose run --rm setup-storage` |
+| `curl` can upload but the browser reports a CORS error | The page’s address isn’t in the bucket’s rule | Add it to `infra/local/cors.json`, then run `docker compose run --rm setup-storage` |
 | `Request has expired` | The link is more than five minutes old | Ask for a new one |
-| `port is already allocated` for 9000 or 9001 | Another program uses the port | Stop it, or change the left-hand port and `S3_PUBLIC_ENDPOINT` together |
+| `port is already allocated` for 4566 | Another program uses the port, often LocalStack | Stop it, or change the left-hand port and `S3_PUBLIC_ENDPOINT` together |
 
 When this stage works, move on to [Stage 4](stage-4-load-balancing.md).
 

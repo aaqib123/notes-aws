@@ -6,7 +6,7 @@ Exported from the Claude Doc on Dec 28, 2026.
 
 1. [Stage 1: Notes API and Postgres in containers](stage-1-api-in-a-container.md)
 2. [Stage 2: Multiple users](stage-2-multiple-users.md)
-3. [Stage 3: File attachments in MinIO](stage-3-object-storage.md)
+3. [Stage 3: File attachments in S3 storage](stage-3-object-storage.md)
 4. [Stage 4: Load balancing with nginx](stage-4-load-balancing.md)
 5. [Stage 5: Redis caching and shared limits](stage-5-redis.md)
 6. [Stage 6: Kafka events](stage-6-kafka.md)
@@ -38,7 +38,7 @@ The finished app is a REST API where users sign up, log in, and manage their own
 | --- | --- | --- | --- |
 | 1 | Notes API and Postgres in containers | NestJS, SQL basics, migrations, Docker, Docker Compose | Laptop |
 | 2 | Sign-up, login, private notes | Password hashing, JWT, authorization, rate limits, tests | Laptop |
-| 3 | File attachments in MinIO | S3 API, presigned URLs, what belongs in a database and what doesn’t | Laptop |
+| 3 | File attachments in S3 storage (MiniStack) | S3 API, presigned URLs, IAM policies, bucket CORS, what belongs in a database and what doesn’t | Laptop |
 | 4 | Two API copies behind nginx | Load balancing, health checks, stateless apps, database connection limits | Laptop |
 | 5 | Redis | Caching, invalidation, rate limits shared by both copies | Laptop |
 | 6 | Kafka and a stats consumer | Topics, partitions, consumer groups, the outbox pattern | Laptop |
@@ -72,6 +72,7 @@ notes-aws/
 ├── docker-compose.yml      ← runs every service locally (Stage 1 onwards)
 ├── api/                    ← NestJS notes API (Stage 1)
 ├── infra/
+│   ├── local/              ← storage permissions and CORS for MiniStack (Stage 3)
 │   ├── nginx/              ← load balancer config (Stage 4)
 │   └── aws/                ← AWS setup scripts or infrastructure code (Stage 8)
 ├── stats-consumer/         ← Kafka consumer service (Stage 6)
@@ -90,11 +91,11 @@ flowchart TD
     nginx -->|spreads requests| api1["api (copy 1)<br/>AWS: EC2 instance"]
     nginx -->|spreads requests| api2["api (copy 2)<br/>AWS: EC2 instance"]
     api1 --> db["db (Postgres)<br/>AWS: Amazon RDS"]
-    api1 --> minio["minio (attached files)<br/>AWS: Amazon S3"]
+    api1 --> ministack["ministack (attached files)<br/>AWS: Amazon S3"]
     api1 --> redis["redis (cache)<br/>AWS: EC2 or ElastiCache"]
     api1 --> kafka["kafka (events)<br/>AWS: EC2 or Amazon MSK"]
     api2 --> db
-    api2 --> minio
+    api2 --> ministack
     api2 --> redis
     api2 --> kafka
     kafka -->|note events| consumer["stats-consumer<br/>AWS: EC2 instance"]
@@ -103,7 +104,7 @@ flowchart TD
 
 Each box shows the container you run locally and what replaces it on AWS in Stage 8.
 
-Requests pass through nginx to either API copy. Both copies share Postgres, MinIO, Redis and Kafka, and the stats consumer reads Kafka events on its own, so the API never waits for it.
+Requests pass through nginx to either API copy. Both copies share Postgres, MiniStack, Redis and Kafka, and the stats consumer reads Kafka events on its own, so the API never waits for it.
 
 ## Companion reading: the official NestJS tutorial
 
