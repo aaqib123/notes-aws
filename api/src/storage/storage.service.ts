@@ -11,7 +11,7 @@ import {
 import { getSignedUrl } from '@aws-sdk/s3-request-presigner';
 import { Injectable } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import type { Env } from '../../config.ts';
+import type { Env } from '../config.ts';
 
 const LINK_SECONDS = 5 * 60;
 
