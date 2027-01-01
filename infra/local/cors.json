@@ -1,0 +1,9 @@
+{
+  "CORSRules": [
+    {
+      "AllowedOrigins": ["http://localhost:4200"],
+      "AllowedMethods": ["GET", "PUT"],
+      "AllowedHeaders": ["content-type"]
+    }
+  ]
+}
