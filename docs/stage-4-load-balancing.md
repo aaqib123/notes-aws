@@ -26,7 +26,7 @@ Any copy may get any request, so no copy may remember something the others need.
 | Data | Where it lives | Works with two copies? |
 | --- | --- | --- |
 | Users, notes and refresh tokens | Postgres | Yes, both copies use the same database |
-| Attached files | MinIO | Yes, for the same reason |
+| Attached files | S3 storage (MiniStack) | Yes, for the same reason |
 | Access tokens | Nowhere: the signature is checked with the shared secret | Yes, either copy can verify a token |
 | Rate-limit counters | The memory of the copy that counted | **No** |
 
@@ -41,7 +41,7 @@ The last row is a real bug, and this stage lets you watch it happen.
 
 Mixing them up causes trouble. If the liveness check failed whenever Postgres was down, Docker or AWS would keep restarting perfectly good API copies, which can’t fix Postgres.
 
-`/ready` checks Postgres and not MinIO. Every request needs the database, but only attachments need the storage. Without MinIO, a copy can still do most of its work, so it should keep getting requests.
+`/ready` checks Postgres and not the file storage. Every request needs the database, but only attachments need the storage. Without it, a copy can still do most of its work, so it should keep getting requests.
 
 ### Passive and active health checks
 
@@ -190,12 +190,12 @@ x-api: &api
   environment:
     - PORT=3000
     - DATABASE_URL=postgres://notes:notes@db:5432/notes
-    - S3_ENDPOINT=http://minio:9000
-    - S3_PUBLIC_ENDPOINT=http://localhost:9000
+    - S3_ENDPOINT=http://ministack:4566
+    - S3_PUBLIC_ENDPOINT=http://localhost:4566
   depends_on:
     migrate:
       condition: service_completed_successfully
-    create-bucket:
+    setup-storage:
       condition: service_completed_successfully
   healthcheck:
     test: ["CMD", "wget", "-qO-", "http://127.0.0.1:3000/health"]
@@ -254,37 +254,45 @@ services:
       db:
         condition: service_healthy
 
-  minio:
-    image: cgr.dev/chainguard/minio:latest
-    command: server /data --console-address :9001
+  ministack:
+    image: ministackorg/ministack:1.6.6
     environment:
-      - MINIO_ROOT_USER=notes-local
-      - MINIO_ROOT_PASSWORD=notes-local-secret
+      - AUTH=true
+      - AWS_ACCESS_KEY_ID=local-admin
+      - AWS_SECRET_ACCESS_KEY=local-admin-secret
+      - S3_PERSIST=1
+      - S3_DATA_DIR=/data/s3
+      - PERSIST_STATE=1
+      - STATE_DIR=/data/state
     ports:
-      - "127.0.0.1:9000:9000"
-      - "127.0.0.1:9001:9001"
+      - "127.0.0.1:4566:4566"
     volumes:
-      - minio-data:/data
-    healthcheck:
-      test: ["CMD", "mc", "ready", "local"]
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      - ministack-data:/data
     restart: unless-stopped
 
-  create-bucket:
-    image: cgr.dev/chainguard/minio:latest
-    entrypoint: mc
-    command: mb --ignore-existing local/notes-files
+  setup-storage:
+    image: ministackorg/ministack:1.6.6
+    entrypoint: ["sh", "-ec"]
+    command:
+      - |
+        aws s3api head-bucket --bucket notes-files 2>/dev/null || aws s3api create-bucket --bucket notes-files
+        aws s3api put-bucket-cors --bucket notes-files --cors-configuration file:///setup/cors.json
+        aws iam get-user --user-name notes-api >/dev/null 2>&1 || aws iam create-user --user-name notes-api
+        aws iam put-user-policy --user-name notes-api --policy-name notes-api --policy-document file:///setup/api-policy.json
     environment:
-      - MC_HOST_local=http://notes-local:notes-local-secret@minio:9000
+      - AWS_ENDPOINT_URL=http://ministack:4566
+      - AWS_DEFAULT_REGION=us-east-1
+      - AWS_ACCESS_KEY_ID=local-admin
+      - AWS_SECRET_ACCESS_KEY=local-admin-secret
+    volumes:
+      - ./infra/local:/setup:ro
     depends_on:
-      minio:
+      ministack:
         condition: service_healthy
 
 volumes:
   db-data:
-  minio-data:
+  ministack-data:
 ```
 
 - `x-api: &api` defines a block once and gives it a name, and `<<: *api` pastes it in. Compose ignores top-level keys that start with `x-`.

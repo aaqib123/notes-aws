@@ -164,7 +164,7 @@ Add its volume at the bottom of the file:
 ```yaml
 volumes:
   db-data:
-  minio-data:
+  ministack-data:
   kafka-data:
 ```
 

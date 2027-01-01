@@ -12,7 +12,7 @@ Start with the [guide overview](docs/README.md), then work through the lessons i
 
 - [ ] [Stage 1: Notes API and Postgres in containers](docs/stage-1-api-in-a-container.md)
 - [ ] [Stage 2: Multiple users](docs/stage-2-multiple-users.md)
-- [ ] [Stage 3: File attachments in MinIO](docs/stage-3-object-storage.md)
+- [ ] [Stage 3: File attachments in S3 storage](docs/stage-3-object-storage.md)
 - [ ] [Stage 4: Load balancing with nginx](docs/stage-4-load-balancing.md)
 - [ ] [Stage 5: Redis caching and shared limits](docs/stage-5-redis.md)
 - [ ] [Stage 6: Kafka events](docs/stage-6-kafka.md)
