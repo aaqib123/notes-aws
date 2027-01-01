@@ -76,6 +76,8 @@ services:
     environment:
       - PORT=3000
       - DATABASE_URL=postgres://notes:notes@db:5432/notes
+      - S3_ENDPOINT=http://ministack:4566
+      - S3_PUBLIC_ENDPOINT=http://localhost:4566
     depends_on:
       migrate:
         condition: service_completed_successfully
